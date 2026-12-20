@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/yinfengjiujian/eth-event-indexer/actions/workflows/ci.yml/badge.svg)](https://github.com/yinfengjiujian/eth-event-indexer/actions/workflows/ci.yml)
 
-基于 **Go + `go-ethereum` + PostgreSQL** 的轻量级 **EVM 链上 ERC-20 事件索引器**（默认对接 **Ethereum Sepolia 测试网**），核心聚焦 Web3 后端面试与生产高频能力：**断点续扫游标、确认数缓冲、幂等落库、`parentHash` 分叉重组（Reorg）自动回滚重扫**。
+基于 **Go + `go-ethereum` + PostgreSQL** 的轻量级 **EVM 链上 ERC-20 事件索引器**（默认对接 **Ethereum Sepolia 测试网**），核心能力包括：**断点续扫游标、确认数缓冲、幂等落库、`parentHash` 分叉重组（Reorg）自动回滚重扫**。
 
 ---
 
@@ -59,8 +59,11 @@ RPC_URL=https://ethereum-sepolia-rpc.publicnode.com DATABASE_URL="" go run ./cmd
 
 ---
 
-## 推荐学习与自己动手清单（掌握核心 3 块）
+## REST API
 
-1. **[internal/store/migrations/001_init.sql](internal/store/migrations/001_init.sql)**：理解为什么用 `NUMERIC(78, 0)` 存 `uint256`，以及 `ON DELETE CASCADE` 如何让 Reorg 回滚变简单。
-2. **[internal/indexer/indexer.go](internal/indexer/indexer.go)**：通读 `SyncOnce` 与 `checkAndRollbackReorg`，试着自己加一个「批量失败指数退避重试」或「支持 `Approval` 事件」。
-3. **[internal/api/server.go](internal/api/server.go)**：试着自己加一个 `/tokens/{token}/stats` 统计接口（总笔数、唯一地址数）。
+| 接口 | 说明 |
+|---|---|
+| `GET /healthz` | 存活检查 |
+| `GET /status` | 同步游标、已索引区块与转账数量、链头高度与延迟 |
+| `GET /transfers?token=&address=&limit=&offset=` | 按代币或地址筛选分页查询 ERC-20 转账记录 |
+| `GET /address/{address}/transfers?token=&limit=&offset=` | 查询指定地址参与的转账记录 |
