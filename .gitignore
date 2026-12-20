@@ -14,3 +14,7 @@ dist/
 # 本地 AI 协作规则（不提交到 GitHub）
 # Local AI agent instructions (do not commit to GitHub)
 AGENTS.md
+
+# 本地实施手册（不提交到 GitHub）
+# Local implementation roadmap (do not commit to GitHub)
+docs/ROADMAP.md
