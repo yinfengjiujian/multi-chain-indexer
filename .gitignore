@@ -1,0 +1,16 @@
+# 环境变量与密钥（切勿提交）
+# Environment & secrets (NEVER commit)
+.env
+.env.local
+
+# 构建产物与本地数据
+# Build artifacts & local data
+bin/
+dist/
+*.log
+*.db
+.DS_Store
+
+# 本地 AI 协作规则（不提交到 GitHub）
+# Local AI agent instructions (do not commit to GitHub)
+AGENTS.md
