@@ -15,6 +15,7 @@ dist/
 # Local AI agent instructions (do not commit to GitHub)
 AGENTS.md
 
-# 本地实施手册（不提交到 GitHub）
-# Local implementation roadmap (do not commit to GitHub)
-docs/ROADMAP.md
+# 本地架构与数据规范文档（不提交到 GitHub）
+# Local architecture and data spec docs (do not commit to GitHub)
+docs/ARCHITECTURE_DESIGN.md
+docs/DATA_MODEL_SPEC.md

@@ -1,4 +1,4 @@
-package indexer
+package runner
 
 import (
 	"context"
@@ -6,7 +6,8 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/yinfengjiujian/eth-event-indexer/internal/domain"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/ports"
 )
 
 // Options 配置 Indexer 同步行为。
@@ -24,15 +25,15 @@ type Options struct {
 // Indexer 负责按确认数安全追块、检测 parentHash 分叉重组（Reorg）并原子回滚重扫。
 // Indexer safely follows the chain with a confirmation lag, detects parentHash reorgs, and atomically rolls back and re-scans.
 type Indexer struct {
-	chain domain.ChainClient
-	store domain.Store
+	chain ports.ChainClient
+	store ports.Store
 	opts  Options
 	log   *slog.Logger
 }
 
 // New 创建 Indexer 实例。
 // New creates a new Indexer instance.
-func New(chain domain.ChainClient, store domain.Store, opts Options) *Indexer {
+func New(chain ports.ChainClient, store ports.Store, opts Options) *Indexer {
 	if opts.BatchSize == 0 {
 		opts.BatchSize = 100
 	}
@@ -132,7 +133,7 @@ func (idx *Indexer) SyncOnce(ctx context.Context) (uint64, error) {
 
 	// 核心步骤 2：拉取批次区块头并逐块校验 parentHash 连续性
 	// Core step 2: Fetch batch block headers and verify parentHash continuity block by block.
-	blocks := make([]domain.Block, 0, toBlock-fromBlock+1)
+	blocks := make([]model.Block, 0, toBlock-fromBlock+1)
 	for num := fromBlock; num <= toBlock; num++ {
 		b, err := idx.chain.BlockByNumber(ctx, num)
 		if err != nil {
@@ -172,7 +173,7 @@ func (idx *Indexer) SyncOnce(ctx context.Context) (uint64, error) {
 
 // checkAndRollbackReorg 从游标最新块向上回溯，找到与规范链重新对齐的公共祖先，并原子删除分叉尾部。
 // checkAndRollbackReorg walks backward from the cursor tip to find the common ancestor on the canonical chain and atomically deletes the forked suffix.
-func (idx *Indexer) checkAndRollbackReorg(ctx context.Context, cursor *domain.SyncCursor) error {
+func (idx *Indexer) checkAndRollbackReorg(ctx context.Context, cursor *model.SyncCursor) error {
 	tip := cursor.LastBlock
 	local, err := idx.store.GetBlock(ctx, tip)
 	if err != nil || local == nil {

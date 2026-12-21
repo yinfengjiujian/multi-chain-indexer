@@ -1,0 +1,63 @@
+# 测试环境配置（Sepolia / Nile / Devnet）；敏感参数仅允许使用 ${ENV_VAR} 占位符
+# Test environment configuration (Sepolia / Nile / Devnet); secrets must use ${ENV_VAR} placeholders only.
+
+environment: test
+
+database:
+  dsn: ${TEST_DATABASE_DSN}
+  max_open_conns: 20
+  max_idle_conns: 5
+  conn_max_lifetime: 30m
+
+server:
+  addr: ":18080"
+  read_timeout: 10s
+  write_timeout: 15s
+
+logging:
+  level: info
+  format: text
+
+chains:
+  - key: ethereum-sepolia
+    adapter: evm
+    enabled: true
+    rpc_url: ${SEPOLIA_RPC_URL}
+    expected_chain_id: "11155111"
+    confirmations: 6
+    use_finalized_head: false
+    max_reorg_depth: 64
+    batch_size: 50
+    header_batch_size: 25
+    poll_interval: 5s
+    rpc_timeout: 15s
+    rpc_max_retries: 3
+    tasks:
+      - task_key: sepolia_erc20_all
+        decoder: erc20_transfer
+        decoder_version: v1
+        scope: full
+        scope_params: {}
+        start_block: 0
+        enabled: true
+      - task_key: sepolia_usdc_watch
+        decoder: erc20_transfer
+        decoder_version: v1
+        scope: contract
+        scope_params:
+          contracts: []
+        start_block: 0
+        enabled: false
+
+  - key: tron-nile
+    adapter: tron
+    enabled: false
+    rpc_url: ${TRON_NILE_RPC_URL}
+    tasks: []
+
+  - key: solana-devnet
+    adapter: solana
+    enabled: false
+    rpc_url: ${SOLANA_DEVNET_RPC_URL}
+    commitment: confirmed
+    tasks: []

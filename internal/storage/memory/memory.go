@@ -1,4 +1,4 @@
-package store
+package memory
 
 import (
 	"context"
@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/yinfengjiujian/eth-event-indexer/internal/domain"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
 )
 
 // transferKey 使用区块高度与日志序号组成转账事件的唯一主键。
@@ -21,24 +21,24 @@ type transferKey struct {
 // MemoryStore is an in-memory store for unit tests and database-free dry runs, matching PostgresStore semantics.
 type MemoryStore struct {
 	mu        sync.RWMutex
-	blocks    map[uint64]domain.Block
-	transfers map[transferKey]domain.TransferEvent
-	cursors   map[string]domain.SyncCursor
+	blocks    map[uint64]model.Block
+	transfers map[transferKey]model.TransferEvent
+	cursors   map[string]model.SyncCursor
 }
 
 // NewMemoryStore 创建一个空的 MemoryStore。
 // NewMemoryStore creates an empty MemoryStore.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		blocks:    make(map[uint64]domain.Block),
-		transfers: make(map[transferKey]domain.TransferEvent),
-		cursors:   make(map[string]domain.SyncCursor),
+		blocks:    make(map[uint64]model.Block),
+		transfers: make(map[transferKey]model.TransferEvent),
+		cursors:   make(map[string]model.SyncCursor),
 	}
 }
 
 // GetCursor 读取指定名称的同步游标副本；不存在时返回 (nil, nil)。
 // GetCursor returns a copy of the sync cursor for the given name, or (nil, nil) if absent.
-func (m *MemoryStore) GetCursor(_ context.Context, name string) (*domain.SyncCursor, error) {
+func (m *MemoryStore) GetCursor(_ context.Context, name string) (*model.SyncCursor, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	c, ok := m.cursors[name]
@@ -51,7 +51,7 @@ func (m *MemoryStore) GetCursor(_ context.Context, name string) (*domain.SyncCur
 
 // GetBlock 读取指定高度的区块摘要副本；不存在时返回 (nil, nil)。
 // GetBlock returns a copy of the block summary at the given height, or (nil, nil) if absent.
-func (m *MemoryStore) GetBlock(_ context.Context, number uint64) (*domain.Block, error) {
+func (m *MemoryStore) GetBlock(_ context.Context, number uint64) (*model.Block, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	b, ok := m.blocks[number]
@@ -64,7 +64,7 @@ func (m *MemoryStore) GetBlock(_ context.Context, number uint64) (*domain.Block,
 
 // SaveBatch 幂等写入一批区块与转账事件，并更新对应游标进度。
 // SaveBatch idempotently stores a batch of blocks and transfer events and updates the cursor.
-func (m *MemoryStore) SaveBatch(_ context.Context, cursorName string, blocks []domain.Block, events []domain.TransferEvent, reorgDelta uint64) error {
+func (m *MemoryStore) SaveBatch(_ context.Context, cursorName string, blocks []model.Block, events []model.TransferEvent, reorgDelta uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -135,7 +135,7 @@ func (m *MemoryStore) RollbackFrom(_ context.Context, cursorName string, fromBlo
 
 // ListTransfers 按筛选条件查询转账记录，并按区块高度和日志序号倒序分页返回。
 // ListTransfers filters transfers and returns them paginated in descending block number and log index order.
-func (m *MemoryStore) ListTransfers(_ context.Context, filter domain.TransferFilter) ([]domain.TransferEvent, error) {
+func (m *MemoryStore) ListTransfers(_ context.Context, filter model.TransferFilter) ([]model.TransferEvent, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
@@ -150,7 +150,7 @@ func (m *MemoryStore) ListTransfers(_ context.Context, filter domain.TransferFil
 		offset = 0
 	}
 
-	matched := make([]domain.TransferEvent, 0)
+	matched := make([]model.TransferEvent, 0)
 	for _, ev := range m.transfers {
 		if token != "" && strings.ToLower(ev.Token) != token {
 			continue
@@ -169,7 +169,7 @@ func (m *MemoryStore) ListTransfers(_ context.Context, filter domain.TransferFil
 	})
 
 	if offset >= len(matched) {
-		return []domain.TransferEvent{}, nil
+		return []model.TransferEvent{}, nil
 	}
 	end := offset + limit
 	if end > len(matched) {
@@ -186,6 +186,6 @@ func (m *MemoryStore) Stats(_ context.Context) (int64, int64, error) {
 	return int64(len(m.blocks)), int64(len(m.transfers)), nil
 }
 
-// Close 为实现 domain.Store 接口的空操作。
-// Close is a no-op to satisfy the domain.Store interface.
+// Close 为实现 ports.Store 接口的空操作。
+// Close is a no-op to satisfy the ports.Store interface.
 func (m *MemoryStore) Close() error { return nil }

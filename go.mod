@@ -1,4 +1,4 @@
-module github.com/yinfengjiujian/eth-event-indexer
+module github.com/yinfengjiujian/multi-chain-indexer
 
 go 1.25.0
 

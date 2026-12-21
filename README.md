@@ -1,8 +1,8 @@
-# eth-event-indexer
+# multi-chain-indexer
 
 [English](README.en.md) | [中文](README.md)
 
-[![CI](https://github.com/yinfengjiujian/eth-event-indexer/actions/workflows/ci.yml/badge.svg)](https://github.com/yinfengjiujian/eth-event-indexer/actions/workflows/ci.yml)
+[![CI](https://github.com/yinfengjiujian/multi-chain-indexer/actions/workflows/ci.yml/badge.svg)](https://github.com/yinfengjiujian/multi-chain-indexer/actions/workflows/ci.yml)
 
 基于 **Go + `go-ethereum` + PostgreSQL** 的轻量级 **EVM 链上 ERC-20 事件索引器**（默认对接 **Ethereum Sepolia 测试网**），核心能力包括：**断点续扫游标、确认数缓冲、幂等落库、`parentHash` 分叉重组（Reorg）自动回滚重扫**。
 
@@ -12,9 +12,9 @@
 
 ```mermaid
 flowchart LR
-    RPC["Ethereum Sepolia RPC"] -->|Header / FilterLogs| Chain["internal/chain (ethclient + ABI Decode)"]
-    Chain --> Indexer["internal/indexer (Backfill + Confirmations + Reorg)"]
-    Indexer -->|Atomic Tx| Store["internal/store (PostgreSQL / MemoryStore)"]
+    RPC["Ethereum Sepolia RPC"] -->|Header / FilterLogs| Chain["internal/chains/evm (ethclient + ABI Decode)"]
+    Chain --> Indexer["internal/engine/runner (Backfill + Confirmations + Reorg)"]
+    Indexer -->|Atomic Tx| Store["internal/storage/{postgres,memory}"]
     API["internal/api (net/http REST)"] --> Store
     API --> Chain
     User["Client / Explorer"] --> API
@@ -28,7 +28,7 @@ flowchart LR
 - **确认数缓冲 + 断点续扫**：仅追到 `latest - CONFIRMATIONS` 安全头；游标保存在 `sync_cursors` 表，重启后无缝续扫。
 - **幂等防重**：`erc20_transfers` 以 `(block_number, log_index)` 作为主键并配合 `ON CONFLICT DO NOTHING`。
 - **Reorg 自动检测与回滚**：每次续扫校验本地游标块哈希与链上规范哈希；一旦分叉，向上回溯共同祖先并在单个事务中 `DELETE FROM blocks WHERE number >= forkBlock`（`ON DELETE CASCADE` 级联清理事件），随后重扫正确分支。
-- **可测性强**：抽象 `domain.ChainClient` 与 `domain.Store` 接口，内置 `MemoryStore`，无需真实 RPC 或数据库即可运行 `-race` 单测。
+- **可测性强**：抽象 `ports.ChainClient` 与 `ports.Store` 接口，内置 `MemoryStore`，无需真实 RPC 或数据库即可运行 `-race` 单测。
 
 ---
 

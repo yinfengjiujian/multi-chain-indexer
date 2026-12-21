@@ -1,4 +1,4 @@
-name: eth-event-indexer
+name: multi-chain-indexer
 
 services:
   postgres:

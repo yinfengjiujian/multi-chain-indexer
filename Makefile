@@ -2,10 +2,10 @@
 
 build:
 	mkdir -p bin
-	go build -o ./bin/eth-event-indexer ./cmd/indexer
+	go build -o ./bin/multi-chain-indexer ./cmd/indexer
 
 run: build
-	./bin/eth-event-indexer
+	./bin/multi-chain-indexer
 
 test:
 	go test -count=1 -race -cover ./...

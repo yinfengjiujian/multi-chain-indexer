@@ -1,0 +1,35 @@
+# 生产环境配置模板（主网）；敏感参数仅允许使用 ${ENV_VAR} 占位符
+# Production environment configuration template (mainnet); secrets must use ${ENV_VAR} placeholders only.
+
+environment: production
+
+database:
+  dsn: ${PROD_DATABASE_DSN}
+  max_open_conns: 40
+  max_idle_conns: 10
+  conn_max_lifetime: 30m
+
+server:
+  addr: ":8080"
+  read_timeout: 10s
+  write_timeout: 15s
+
+logging:
+  level: info
+  format: json
+
+chains:
+  - key: ethereum-mainnet
+    adapter: evm
+    enabled: false
+    rpc_url: ${ETH_MAINNET_RPC_URL}
+    expected_chain_id: "1"
+    confirmations: 12
+    use_finalized_head: true
+    max_reorg_depth: 64
+    batch_size: 50
+    header_batch_size: 25
+    poll_interval: 5s
+    rpc_timeout: 15s
+    rpc_max_retries: 3
+    tasks: []

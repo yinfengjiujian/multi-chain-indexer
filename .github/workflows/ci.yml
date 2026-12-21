@@ -3,8 +3,20 @@ name: CI
 on:
   push:
     branches: [main]
+    # 仅改文档或忽略文件时不触发 CI，避免无效构建
+    # Skip CI when only docs or ignore files change to avoid unnecessary runs
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.gitignore'
   pull_request:
     branches: [main]
+    # PR 仅改文档或忽略文件时同样跳过 CI
+    # Also skip CI on PRs that only touch docs or ignore files
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.gitignore'
 
 permissions:
   contents: read
@@ -22,5 +34,5 @@ jobs:
       - run: go mod verify
       - run: go vet ./...
       - run: go test -count=1 -race -cover ./...
-      - run: CGO_ENABLED=0 go build -o ./bin/eth-event-indexer ./cmd/indexer
+      - run: CGO_ENABLED=0 go build -o ./bin/multi-chain-indexer ./cmd/indexer
       - run: docker compose config -q

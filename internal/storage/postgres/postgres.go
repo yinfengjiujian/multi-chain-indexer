@@ -1,8 +1,7 @@
-package store
+package postgres
 
 import (
 	"context"
-	_ "embed"
 	"errors"
 	"fmt"
 	"math/big"
@@ -10,11 +9,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/yinfengjiujian/eth-event-indexer/internal/domain"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
+	"github.com/yinfengjiujian/multi-chain-indexer/migrations"
 )
-
-//go:embed migrations/001_init.sql
-var initMigrationSQL string
 
 // PostgresStore 基于 pgx/v5 实现事务原子写入、幂等去重与 ON DELETE CASCADE 分叉回滚。
 // PostgresStore uses pgx/v5 for atomic transactional writes, idempotent deduplication, and ON DELETE CASCADE reorg rollbacks.
@@ -33,7 +30,7 @@ func NewPostgresStore(ctx context.Context, dsn string) (*PostgresStore, error) {
 		pool.Close()
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
-	if _, err := pool.Exec(ctx, initMigrationSQL); err != nil {
+	if _, err := pool.Exec(ctx, migrations.InitSQL); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("apply init migration: %w", err)
 	}
@@ -42,8 +39,8 @@ func NewPostgresStore(ctx context.Context, dsn string) (*PostgresStore, error) {
 
 // GetCursor 从 sync_cursors 表读取指定名称的游标；未找到时返回 (nil, nil)。
 // GetCursor loads the cursor for the given name from sync_cursors, returning (nil, nil) if not found.
-func (p *PostgresStore) GetCursor(ctx context.Context, name string) (*domain.SyncCursor, error) {
-	var c domain.SyncCursor
+func (p *PostgresStore) GetCursor(ctx context.Context, name string) (*model.SyncCursor, error) {
+	var c model.SyncCursor
 	var lastBlock, reorgs int64
 	err := p.pool.QueryRow(ctx,
 		`SELECT name, last_block, last_hash, reorg_events FROM sync_cursors WHERE name = $1`,
@@ -62,8 +59,8 @@ func (p *PostgresStore) GetCursor(ctx context.Context, name string) (*domain.Syn
 
 // GetBlock 从 blocks 表读取指定高度的区块摘要；未找到时返回 (nil, nil)。
 // GetBlock loads the block summary at the given height from blocks, returning (nil, nil) if not found.
-func (p *PostgresStore) GetBlock(ctx context.Context, number uint64) (*domain.Block, error) {
-	var b domain.Block
+func (p *PostgresStore) GetBlock(ctx context.Context, number uint64) (*model.Block, error) {
+	var b model.Block
 	var num, ts int64
 	err := p.pool.QueryRow(ctx,
 		`SELECT number, hash, parent_hash, timestamp FROM blocks WHERE number = $1`,
@@ -82,7 +79,7 @@ func (p *PostgresStore) GetBlock(ctx context.Context, number uint64) (*domain.Bl
 
 // SaveBatch 在单个事务内 upsert 区块、幂等插入转账事件并更新同步游标。
 // SaveBatch upserts blocks, idempotently inserts transfer events, and updates the sync cursor in a single transaction.
-func (p *PostgresStore) SaveBatch(ctx context.Context, cursorName string, blocks []domain.Block, events []domain.TransferEvent, reorgDelta uint64) error {
+func (p *PostgresStore) SaveBatch(ctx context.Context, cursorName string, blocks []model.Block, events []model.TransferEvent, reorgDelta uint64) error {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -185,7 +182,7 @@ func (p *PostgresStore) RollbackFrom(ctx context.Context, cursorName string, fro
 
 // ListTransfers 从 erc20_transfers 表按条件筛选，并按区块高度与日志序号倒序分页查询。
 // ListTransfers queries erc20_transfers with optional filters, ordered by block number and log index descending with pagination.
-func (p *PostgresStore) ListTransfers(ctx context.Context, filter domain.TransferFilter) ([]domain.TransferEvent, error) {
+func (p *PostgresStore) ListTransfers(ctx context.Context, filter model.TransferFilter) ([]model.TransferEvent, error) {
 	limit := filter.Limit
 	if limit <= 0 || limit > 200 {
 		limit = 50
@@ -226,9 +223,9 @@ func (p *PostgresStore) ListTransfers(ctx context.Context, filter domain.Transfe
 	}
 	defer rows.Close()
 
-	out := make([]domain.TransferEvent, 0)
+	out := make([]model.TransferEvent, 0)
 	for rows.Next() {
-		var ev domain.TransferEvent
+		var ev model.TransferEvent
 		var blockNum int64
 		var txIdx, logIdx int32
 		if err := rows.Scan(&blockNum, &ev.BlockHash, &ev.TxHash, &txIdx, &logIdx, &ev.Token, &ev.From, &ev.To, &ev.AmountRaw); err != nil {

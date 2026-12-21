@@ -1,4 +1,4 @@
-package indexer
+package runner
 
 import (
 	"context"
@@ -7,15 +7,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yinfengjiujian/eth-event-indexer/internal/domain"
-	"github.com/yinfengjiujian/eth-event-indexer/internal/store"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/storage/memory"
 )
 
 // fakeChain 是用于单测的假链实现，支持模拟正常出块与分叉重组。
 // fakeChain is a fake chain client for unit tests supporting normal block production and reorgs.
 type fakeChain struct {
-	blocks    map[uint64]domain.Block
-	transfers []domain.TransferEvent
+	blocks    map[uint64]model.Block
+	transfers []model.TransferEvent
 	latest    uint64
 }
 
@@ -31,7 +31,7 @@ func (f *fakeChain) LatestBlockNumber(context.Context) (uint64, error) {
 
 // BlockByNumber 返回指定高度的模拟区块副本；不存在时返回错误。
 // BlockByNumber returns a copy of the fake block at the given height, or an error if missing.
-func (f *fakeChain) BlockByNumber(_ context.Context, number uint64) (*domain.Block, error) {
+func (f *fakeChain) BlockByNumber(_ context.Context, number uint64) (*model.Block, error) {
 	b, ok := f.blocks[number]
 	if !ok {
 		return nil, fmt.Errorf("block %d not found", number)
@@ -42,8 +42,8 @@ func (f *fakeChain) BlockByNumber(_ context.Context, number uint64) (*domain.Blo
 
 // FetchTransfers 返回落在 [fromBlock, toBlock] 区间内的模拟转账事件。
 // FetchTransfers returns fake transfer events whose block number falls within [fromBlock, toBlock].
-func (f *fakeChain) FetchTransfers(_ context.Context, fromBlock, toBlock uint64, _ []string) ([]domain.TransferEvent, error) {
-	var out []domain.TransferEvent
+func (f *fakeChain) FetchTransfers(_ context.Context, fromBlock, toBlock uint64, _ []string) ([]model.TransferEvent, error) {
+	var out []model.TransferEvent
 	for _, ev := range f.transfers {
 		if ev.BlockNumber >= fromBlock && ev.BlockNumber <= toBlock {
 			out = append(out, ev)
@@ -56,13 +56,13 @@ func (f *fakeChain) FetchTransfers(_ context.Context, fromBlock, toBlock uint64,
 // TestIndexerBackfillConfirmationsAndReorg verifies backfill, confirmation buffering, and reorg rollback/re-indexing.
 func TestIndexerBackfillConfirmationsAndReorg(t *testing.T) {
 	ctx := context.Background()
-	mem := store.NewMemoryStore()
+	mem := memory.NewMemoryStore()
 
 	// 规范链 A：区块 1..6（confirmations=1 -> safeHead=5）
 	// Canonical chain A: blocks 1..6 (confirmations=1 -> safeHead=5)
 	fc := &fakeChain{
 		latest: 6,
-		blocks: map[uint64]domain.Block{
+		blocks: map[uint64]model.Block{
 			1: {Number: 1, Hash: "0xa1", ParentHash: "0x00", Timestamp: 100},
 			2: {Number: 2, Hash: "0xa2", ParentHash: "0xa1", Timestamp: 112},
 			3: {Number: 3, Hash: "0xa3", ParentHash: "0xa2", Timestamp: 124},
@@ -70,7 +70,7 @@ func TestIndexerBackfillConfirmationsAndReorg(t *testing.T) {
 			5: {Number: 5, Hash: "0xa5", ParentHash: "0xa4", Timestamp: 148},
 			6: {Number: 6, Hash: "0xa6", ParentHash: "0xa5", Timestamp: 160},
 		},
-		transfers: []domain.TransferEvent{
+		transfers: []model.TransferEvent{
 			{BlockNumber: 2, BlockHash: "0xa2", TxHash: "0xt2", LogIndex: 0, Token: "0xtok", From: "0x1", To: "0x2", Amount: big.NewInt(100), AmountRaw: "100"},
 			{BlockNumber: 4, BlockHash: "0xa4", TxHash: "0xt4", LogIndex: 0, Token: "0xtok", From: "0x2", To: "0x3", Amount: big.NewInt(50), AmountRaw: "50"},
 			{BlockNumber: 5, BlockHash: "0xa5", TxHash: "0xt5", LogIndex: 0, Token: "0xtok", From: "0x3", To: "0x4", Amount: big.NewInt(25), AmountRaw: "25"},
@@ -110,12 +110,12 @@ func TestIndexerBackfillConfirmationsAndReorg(t *testing.T) {
 
 	// 模拟从区块 4 开始的 Reorg（区块 1..3 保持不变，4..6 被分支 B 替换）
 	// Simulate reorg starting at block 4 (blocks 1..3 stay identical, 4..6 replaced with branch B)
-	fc.blocks[4] = domain.Block{Number: 4, Hash: "0xb4", ParentHash: "0xa3", Timestamp: 137}
-	fc.blocks[5] = domain.Block{Number: 5, Hash: "0xb5", ParentHash: "0xb4", Timestamp: 149}
-	fc.blocks[6] = domain.Block{Number: 6, Hash: "0xb6", ParentHash: "0xb5", Timestamp: 161}
-	fc.blocks[7] = domain.Block{Number: 7, Hash: "0xb7", ParentHash: "0xb6", Timestamp: 173}
+	fc.blocks[4] = model.Block{Number: 4, Hash: "0xb4", ParentHash: "0xa3", Timestamp: 137}
+	fc.blocks[5] = model.Block{Number: 5, Hash: "0xb5", ParentHash: "0xb4", Timestamp: 149}
+	fc.blocks[6] = model.Block{Number: 6, Hash: "0xb6", ParentHash: "0xb5", Timestamp: 161}
+	fc.blocks[7] = model.Block{Number: 7, Hash: "0xb7", ParentHash: "0xb6", Timestamp: 173}
 	fc.latest = 7
-	fc.transfers = []domain.TransferEvent{
+	fc.transfers = []model.TransferEvent{
 		{BlockNumber: 2, BlockHash: "0xa2", TxHash: "0xt2", LogIndex: 0, Token: "0xtok", From: "0x1", To: "0x2", Amount: big.NewInt(100), AmountRaw: "100"},
 		{BlockNumber: 4, BlockHash: "0xb4", TxHash: "0xt4b", LogIndex: 0, Token: "0xtok", From: "0x9", To: "0x8", Amount: big.NewInt(999), AmountRaw: "999"},
 	}
@@ -132,7 +132,7 @@ func TestIndexerBackfillConfirmationsAndReorg(t *testing.T) {
 		t.Fatalf("unexpected cursor after reorg: %+v err=%v", cur, err)
 	}
 
-	events, err := mem.ListTransfers(ctx, domain.TransferFilter{Limit: 10})
+	events, err := mem.ListTransfers(ctx, model.TransferFilter{Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,22 +8,22 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/yinfengjiujian/eth-event-indexer/internal/domain"
-	"github.com/yinfengjiujian/eth-event-indexer/internal/store"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/storage/memory"
 )
 
 // TestAPIEndpoints 验证 /healthz、/status 与 /address/{address}/transfers 接口的响应。
 // TestAPIEndpoints verifies responses for /healthz, /status, and /address/{address}/transfers endpoints.
 func TestAPIEndpoints(t *testing.T) {
 	ctx := context.Background()
-	mem := store.NewMemoryStore()
+	mem := memory.NewMemoryStore()
 	alice := "0x1111111111111111111111111111111111111111"
 	bob := "0x2222222222222222222222222222222222222222"
 	tok := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-	if err := mem.SaveBatch(ctx, "test", []domain.Block{
+	if err := mem.SaveBatch(ctx, "test", []model.Block{
 		{Number: 10, Hash: "0xh10", ParentHash: "0xh9", Timestamp: 1000},
-	}, []domain.TransferEvent{
+	}, []model.TransferEvent{
 		{BlockNumber: 10, BlockHash: "0xh10", TxHash: "0xt1", LogIndex: 0, Token: tok, From: alice, To: bob, Amount: big.NewInt(500), AmountRaw: "500"},
 	}, 0); err != nil {
 		t.Fatal(err)

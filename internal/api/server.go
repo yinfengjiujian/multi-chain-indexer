@@ -7,21 +7,22 @@ import (
 	"strings"
 	"time"
 
-	"github.com/yinfengjiujian/eth-event-indexer/internal/domain"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/ports"
 )
 
 // Server 提供索引器查询与健康检查 HTTP API（纯标准库 net/http，零多余依赖）。
 // Server provides the indexer query and health-check HTTP API using only the standard library net/http package.
 type Server struct {
-	store      domain.Store
-	chain      domain.ChainClient
+	store      ports.Store
+	chain      ports.ChainClient
 	cursorName string
 	mux        *http.ServeMux
 }
 
 // NewServer 创建并注册路由。
 // NewServer creates a Server and registers its HTTP routes.
-func NewServer(store domain.Store, chain domain.ChainClient, cursorName string) *Server {
+func NewServer(store ports.Store, chain ports.ChainClient, cursorName string) *Server {
 	s := &Server{
 		store:      store,
 		chain:      chain,
@@ -95,7 +96,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 // handleTransfers handles GET /transfers with address, token, limit, and offset query filters.
 func (s *Server) handleTransfers(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	filter := domain.TransferFilter{
+	filter := model.TransferFilter{
 		Address: strings.ToLower(strings.TrimSpace(q.Get("address"))),
 		Token:   strings.ToLower(strings.TrimSpace(q.Get("token"))),
 		Limit:   parseIntDefault(q.Get("limit"), 50),
@@ -121,7 +122,7 @@ func (s *Server) handleAddressTransfers(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	q := r.URL.Query()
-	filter := domain.TransferFilter{
+	filter := model.TransferFilter{
 		Address: addr,
 		Token:   strings.ToLower(strings.TrimSpace(q.Get("token"))),
 		Limit:   parseIntDefault(q.Get("limit"), 50),

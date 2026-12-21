@@ -1,4 +1,4 @@
-package chain
+package evm
 
 import (
 	"context"
@@ -10,15 +10,15 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
-	"github.com/yinfengjiujian/eth-event-indexer/internal/domain"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
 )
 
 // TransferEventTopic 是 keccak256("Transfer(address,address,uint256)")。
 // TransferEventTopic is keccak256("Transfer(address,address,uint256)").
 var TransferEventTopic = common.HexToHash("0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef")
 
-// EthClient 封装 go-ethereum ethclient 实现 domain.ChainClient。
-// EthClient wraps go-ethereum's ethclient to implement domain.ChainClient.
+// EthClient 封装 go-ethereum ethclient 实现 ports.ChainClient。
+// EthClient wraps go-ethereum's ethclient to implement ports.ChainClient.
 type EthClient struct {
 	client *ethclient.Client
 }
@@ -45,14 +45,14 @@ func (e *EthClient) LatestBlockNumber(ctx context.Context) (uint64, error) {
 	return e.client.BlockNumber(ctx)
 }
 
-// BlockByNumber 按高度拉取规范链区块头并转换为 domain.Block。
-// BlockByNumber fetches the canonical block header at the given height and converts it to domain.Block.
-func (e *EthClient) BlockByNumber(ctx context.Context, number uint64) (*domain.Block, error) {
+// BlockByNumber 按高度拉取规范链区块头并转换为 model.Block。
+// BlockByNumber fetches the canonical block header at the given height and converts it to model.Block.
+func (e *EthClient) BlockByNumber(ctx context.Context, number uint64) (*model.Block, error) {
 	header, err := e.client.HeaderByNumber(ctx, new(big.Int).SetUint64(number))
 	if err != nil {
 		return nil, err
 	}
-	return &domain.Block{
+	return &model.Block{
 		Number:     header.Number.Uint64(),
 		Hash:       strings.ToLower(header.Hash().Hex()),
 		ParentHash: strings.ToLower(header.ParentHash.Hex()),
@@ -62,7 +62,7 @@ func (e *EthClient) BlockByNumber(ctx context.Context, number uint64) (*domain.B
 
 // FetchTransfers 查询指定区块区间和可选合约列表内的 ERC-20 Transfer 事件。
 // FetchTransfers queries ERC-20 Transfer events within the given block range and optional contract address list.
-func (e *EthClient) FetchTransfers(ctx context.Context, fromBlock, toBlock uint64, contracts []string) ([]domain.TransferEvent, error) {
+func (e *EthClient) FetchTransfers(ctx context.Context, fromBlock, toBlock uint64, contracts []string) ([]model.TransferEvent, error) {
 	query := ethereum.FilterQuery{
 		FromBlock: new(big.Int).SetUint64(fromBlock),
 		ToBlock:   new(big.Int).SetUint64(toBlock),
@@ -84,7 +84,7 @@ func (e *EthClient) FetchTransfers(ctx context.Context, fromBlock, toBlock uint6
 		return nil, err
 	}
 
-	events := make([]domain.TransferEvent, 0, len(logs))
+	events := make([]model.TransferEvent, 0, len(logs))
 	for _, l := range logs {
 		ev, ok := DecodeERC20TransferLog(l)
 		if !ok {
@@ -97,17 +97,17 @@ func (e *EthClient) FetchTransfers(ctx context.Context, fromBlock, toBlock uint6
 
 // DecodeERC20TransferLog 解码标准 ERC-20 Transfer 日志；跳过 ERC-721（4 个 topic）或已回滚日志。
 // DecodeERC20TransferLog decodes a standard ERC-20 Transfer log, skipping ERC-721 (4 topics) and removed logs.
-func DecodeERC20TransferLog(l types.Log) (domain.TransferEvent, bool) {
+func DecodeERC20TransferLog(l types.Log) (model.TransferEvent, bool) {
 	if l.Removed {
-		return domain.TransferEvent{}, false
+		return model.TransferEvent{}, false
 	}
 	// 标准 ERC-20 Transfer 有 3 个 topic: [signature, from, to]，data 为 32 字节 uint256 金额
 	// A standard ERC-20 Transfer has 3 topics [signature, from, to] and a 32-byte uint256 amount in data.
 	if len(l.Topics) != 3 || l.Topics[0] != TransferEventTopic || len(l.Data) < 32 {
-		return domain.TransferEvent{}, false
+		return model.TransferEvent{}, false
 	}
 	amount := new(big.Int).SetBytes(l.Data[:32])
-	return domain.TransferEvent{
+	return model.TransferEvent{
 		BlockNumber: l.BlockNumber,
 		BlockHash:   strings.ToLower(l.BlockHash.Hex()),
 		TxHash:      strings.ToLower(l.TxHash.Hex()),

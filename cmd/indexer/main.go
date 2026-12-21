@@ -10,12 +10,13 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/yinfengjiujian/eth-event-indexer/internal/api"
-	"github.com/yinfengjiujian/eth-event-indexer/internal/chain"
-	"github.com/yinfengjiujian/eth-event-indexer/internal/config"
-	"github.com/yinfengjiujian/eth-event-indexer/internal/domain"
-	"github.com/yinfengjiujian/eth-event-indexer/internal/indexer"
-	"github.com/yinfengjiujian/eth-event-indexer/internal/store"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/api"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/config"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/ports"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/runner"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/storage/memory"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/storage/postgres"
 )
 
 // main 初始化配置、RPC 客户端、存储层、索引器与 HTTP API 服务，并优雅处理退出信号。
@@ -33,7 +34,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	ethClient, err := chain.Dial(ctx, cfg.RPCURL)
+	ethClient, err := evm.Dial(ctx, cfg.RPCURL)
 	if err != nil {
 		logger.Error("connect rpc failed", "err", err)
 		os.Exit(1)
@@ -46,9 +47,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	var st domain.Store
+	var st ports.Store
 	if cfg.DatabaseURL != "" {
-		pg, err := store.NewPostgresStore(ctx, cfg.DatabaseURL)
+		pg, err := postgres.NewPostgresStore(ctx, cfg.DatabaseURL)
 		if err != nil {
 			logger.Error("connect postgres failed", "err", err)
 			os.Exit(1)
@@ -56,12 +57,12 @@ func main() {
 		st = pg
 		logger.Info("using PostgreSQL store")
 	} else {
-		st = store.NewMemoryStore()
+		st = memory.NewMemoryStore()
 		logger.Warn("DATABASE_URL empty; using ephemeral in-memory store")
 	}
 	defer func() { _ = st.Close() }()
 
-	idx := indexer.New(ethClient, st, indexer.Options{
+	idx := runner.New(ethClient, st, runner.Options{
 		CursorName:    cfg.CursorName,
 		Contracts:     cfg.ContractAddresses,
 		StartBlock:    cfg.StartBlock,

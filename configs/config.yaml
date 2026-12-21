@@ -1,0 +1,16 @@
+# 公共默认配置（不含密钥与具体环境地址）
+# Shared default configuration (no secrets or environment-specific endpoints).
+
+database:
+  max_open_conns: 20
+  max_idle_conns: 5
+  conn_max_lifetime: 30m
+
+server:
+  addr: ":18080"
+  read_timeout: 10s
+  write_timeout: 15s
+
+logging:
+  level: info
+  format: text

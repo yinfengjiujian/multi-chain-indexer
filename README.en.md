@@ -1,8 +1,8 @@
-# eth-event-indexer
+# multi-chain-indexer
 
 [English](README.en.md) | [中文](README.md)
 
-[![CI](https://github.com/yinfengjiujian/eth-event-indexer/actions/workflows/ci.yml/badge.svg)](https://github.com/yinfengjiujian/eth-event-indexer/actions/workflows/ci.yml)
+[![CI](https://github.com/yinfengjiujian/multi-chain-indexer/actions/workflows/ci.yml/badge.svg)](https://github.com/yinfengjiujian/multi-chain-indexer/actions/workflows/ci.yml)
 
 A lightweight **EVM ERC-20 event indexer in Go** using **`go-ethereum` (`ethclient`) and PostgreSQL** (targeting **Ethereum Sepolia** by default). Built around production Web3 backend fundamentals: **resumable sync cursors, confirmation lag, idempotent writes, and atomic `parentHash`-based reorg rollback**.
 
@@ -12,9 +12,9 @@ A lightweight **EVM ERC-20 event indexer in Go** using **`go-ethereum` (`ethclie
 
 ```mermaid
 flowchart LR
-    RPC["Ethereum Sepolia RPC"] -->|Headers / FilterLogs| Chain["internal/chain (ethclient + ABI Decode)"]
-    Chain --> Indexer["internal/indexer (Backfill + Confirmations + Reorg)"]
-    Indexer -->|Atomic Tx| Store["internal/store (PostgreSQL / MemoryStore)"]
+    RPC["Ethereum Sepolia RPC"] -->|Headers / FilterLogs| Chain["internal/chains/evm (ethclient + ABI Decode)"]
+    Chain --> Indexer["internal/engine/runner (Backfill + Confirmations + Reorg)"]
+    Indexer -->|Atomic Tx| Store["internal/storage/{postgres,memory}"]
     API["internal/api (net/http REST)"] --> Store
     API --> Chain
     Client["Apps / Analytics"] --> API
@@ -28,7 +28,7 @@ flowchart LR
 - **Confirmation Lag & Resumable Cursors**: Tracks `latest - CONFIRMATIONS` and persists progress in `sync_cursors` for seamless restarts.
 - **Idempotent Storage**: Primary key `(block_number, log_index)` with `ON CONFLICT DO NOTHING` and `NUMERIC(78, 0)` for exact `uint256` precision.
 - **Automatic Reorg Detection & Rollback**: Verifies tip and `parentHash` continuity against the canonical chain; on mismatch, walks back to the common ancestor and deletes forked blocks in one transaction (`ON DELETE CASCADE` clears orphaned transfers), then re-indexes the canonical branch.
-- **Cleanly Testable**: Abstracted `domain.ChainClient` and `domain.Store` interfaces with an in-memory store for fast `-race` unit testing without external services.
+- **Cleanly Testable**: Abstracted `ports.ChainClient` and `ports.Store` interfaces with an in-memory store for fast `-race` unit testing without external services.
 
 ---
 
