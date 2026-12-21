@@ -120,6 +120,4 @@ docker compose config -q
 
 ## Design Docs
 
-- [Architecture Design (V2)](docs/ARCHITECTURE_DESIGN.md) (Chinese)
-- [Data Model & API Spec (V2)](docs/DATA_MODEL_SPEC.md) (Chinese)
-- [Multi-Chain Blueprint](docs/MULTI_CHAIN_BLUEPRINT.md) (Chinese)
+- [Multi-Chain Architecture Blueprint](docs/MULTI_CHAIN_BLUEPRINT.md) (Chinese)

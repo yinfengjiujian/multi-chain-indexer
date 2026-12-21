@@ -128,6 +128,4 @@ docker compose config -q
 
 ## 设计文档
 
-- [顶层架构设计说明书（V2）](docs/ARCHITECTURE_DESIGN.md)
-- [数据模型与接口规范（V2）](docs/DATA_MODEL_SPEC.md)
-- [多链扩展蓝图](docs/MULTI_CHAIN_BLUEPRINT.md)
+- [多链架构总体设计蓝图](docs/MULTI_CHAIN_BLUEPRINT.md)
