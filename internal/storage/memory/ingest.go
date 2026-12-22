@@ -1,0 +1,269 @@
+package memory
+
+import (
+	"context"
+	"fmt"
+	"math/big"
+	"sort"
+	"strings"
+	"sync"
+
+	coreerrors "github.com/yinfengjiujian/multi-chain-indexer/internal/core/errors"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/ports"
+)
+
+// 编译期断言，确保 IngestMemoryStore 完整实现 ports.IngestStore 与 ports.QueryStore 接口。
+// Compile-time checks ensuring IngestMemoryStore implements ports.IngestStore and ports.QueryStore.
+var (
+	_ ports.IngestStore = (*IngestMemoryStore)(nil)
+	_ ports.QueryStore  = (*IngestMemoryStore)(nil)
+)
+
+// ingestTransferKey 使用 (networkID, taskKey, txHash, eventIndex) 对内存事件幂等去重。
+// ingestTransferKey uniquely identifies an ingested transfer record for idempotent deduplication.
+type ingestTransferKey struct {
+	networkID  uint64
+	taskKey    string
+	txHash     string
+	eventIndex string
+}
+
+// ingestBlockKey 以 (networkID, height) 定位规范区块。
+// ingestBlockKey uniquely locates a canonical block by (networkID, height).
+type ingestBlockKey struct {
+	networkID uint64
+	height    uint64
+}
+
+// networkCursor 记录单链网络最新提交块进度及 Reorg 次数。
+// networkCursor records the latest committed tip and reorg count for a chain network.
+type networkCursor struct {
+	height      uint64
+	hash        string
+	reorgEvents uint64
+}
+
+// IngestMemoryStore 提供与 IngestPostgresStore 同语义的 V2 多链内存存储实现。
+// IngestMemoryStore provides an in-memory V2 multi-chain store matching IngestPostgresStore semantics.
+type IngestMemoryStore struct {
+	mu           sync.RWMutex
+	nextNetID    uint64
+	nextRowID    int64
+	networks     map[string]networkMeta
+	blocks       map[ingestBlockKey]model.RawBlock
+	netCursors   map[uint64]networkCursor
+	taskCursors  map[string]networkCursor
+	transfers    map[ingestTransferKey]model.StoredTransfer
+	transferRows []model.StoredTransfer
+}
+
+// networkMeta 存储已注册网络身份，用于 EnsureNetwork 防混库校验。
+// networkMeta stores registered network identity metadata for EnsureNetwork mismatch checks.
+type networkMeta struct {
+	id       uint64
+	identity model.NetworkIdentity
+}
+
+// NewIngestMemoryStore 创建空的 IngestMemoryStore 实例。
+// NewIngestMemoryStore creates an empty IngestMemoryStore instance.
+func NewIngestMemoryStore() *IngestMemoryStore {
+	return &IngestMemoryStore{
+		nextNetID:   1,
+		nextRowID:   1,
+		networks:    make(map[string]networkMeta),
+		blocks:      make(map[ingestBlockKey]model.RawBlock),
+		netCursors:  make(map[uint64]networkCursor),
+		taskCursors: make(map[string]networkCursor),
+		transfers:   make(map[ingestTransferKey]model.StoredTransfer),
+	}
+}
+
+// EnsureNetwork 注册或校验链网络身份；若已存在但 chain_id/genesis_hash 不一致则返回 ErrNetworkMismatch。
+// EnsureNetwork registers or verifies a network identity, returning ErrNetworkMismatch on conflict.
+func (m *IngestMemoryStore) EnsureNetwork(_ context.Context, ident model.NetworkIdentity) (uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.networks[ident.Network]; ok {
+		if existing.identity.NativeChainID != ident.NativeChainID {
+			return 0, fmt.Errorf("%w: network %q chain_id mismatch (stored=%s actual=%s)",
+				coreerrors.ErrNetworkMismatch, ident.Network, existing.identity.NativeChainID, ident.NativeChainID)
+		}
+		if existing.identity.GenesisHash != "" && ident.GenesisHash != "" &&
+			!strings.EqualFold(existing.identity.GenesisHash, ident.GenesisHash) {
+			return 0, fmt.Errorf("%w: network %q genesis_hash mismatch",
+				coreerrors.ErrNetworkMismatch, ident.Network)
+		}
+		return existing.id, nil
+	}
+	id := m.nextNetID
+	m.nextNetID++
+	m.networks[ident.Network] = networkMeta{id: id, identity: ident}
+	return id, nil
+}
+
+// GetNetworkCursor 读取指定链网络当前已提交的游标高度与哈希。
+// GetNetworkCursor returns the committed tip height and hash for the given network.
+func (m *IngestMemoryStore) GetNetworkCursor(_ context.Context, chainNetworkID uint64) (uint64, string, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	c, ok := m.netCursors[chainNetworkID]
+	if !ok {
+		return 0, "", false, nil
+	}
+	return c.height, c.hash, true, nil
+}
+
+// GetRawBlock 读取指定链网络与高度的区块副本；不存在时返回 (nil, nil)。
+// GetRawBlock returns a copy of the stored block at (chainNetworkID, height), or (nil, nil) if absent.
+func (m *IngestMemoryStore) GetRawBlock(_ context.Context, chainNetworkID uint64, height uint64) (*model.RawBlock, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	b, ok := m.blocks[ingestBlockKey{networkID: chainNetworkID, height: height}]
+	if !ok {
+		return nil, nil
+	}
+	cp := b
+	return &cp, nil
+}
+
+// SaveIngestBatch 原子幂等写入区块、多任务解码转账记录及各自游标。
+// SaveIngestBatch atomically and idempotently persists blocks, decoded records, and per-task cursors.
+func (m *IngestMemoryStore) SaveIngestBatch(_ context.Context, chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for _, b := range blocks {
+		m.blocks[ingestBlockKey{networkID: chainNetworkID, height: b.Height}] = b
+	}
+	if len(blocks) > 0 {
+		last := blocks[len(blocks)-1]
+		cur := m.netCursors[chainNetworkID]
+		cur.height = last.Height
+		cur.hash = last.Hash
+		m.netCursors[chainNetworkID] = cur
+	}
+
+	for _, c := range commits {
+		for _, rec := range c.Records {
+			if rec.Transfer == nil {
+				continue
+			}
+			k := ingestTransferKey{
+				networkID:  chainNetworkID,
+				taskKey:    c.TaskKey,
+				txHash:     rec.Transfer.TxHash,
+				eventIndex: rec.Transfer.EventIndex,
+			}
+			if _, exists := m.transfers[k]; exists {
+				continue
+			}
+			cp := *rec.Transfer
+			if rec.Transfer.Amount != nil {
+				cp.Amount = new(big.Int).Set(rec.Transfer.Amount)
+			}
+			row := model.StoredTransfer{ID: m.nextRowID, TaskKey: c.TaskKey, Transfer: cp}
+			m.nextRowID++
+			m.transfers[k] = row
+			m.transferRows = append(m.transferRows, row)
+		}
+		tcKey := fmt.Sprintf("%d:%s", chainNetworkID, c.TaskKey)
+		tc := m.taskCursors[tcKey]
+		tc.height = c.LastBlock
+		tc.hash = c.LastHash
+		m.taskCursors[tcKey] = tc
+	}
+	return nil
+}
+
+// RollbackNetworkFrom 删除指定链网络高度 >= fromHeight 的区块与转账记录，并回退游标递增 Reorg 计数。
+// RollbackNetworkFrom deletes blocks and transfers >= fromHeight for chainNetworkID and rewinds cursors.
+func (m *IngestMemoryStore) RollbackNetworkFrom(_ context.Context, chainNetworkID uint64, fromHeight uint64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for k := range m.blocks {
+		if k.networkID == chainNetworkID && k.height >= fromHeight {
+			delete(m.blocks, k)
+		}
+	}
+	kept := m.transferRows[:0]
+	for _, row := range m.transferRows {
+		if row.Transfer.ChainNetworkID == chainNetworkID && row.Transfer.BlockHeight >= fromHeight {
+			delete(m.transfers, ingestTransferKey{
+				networkID:  chainNetworkID,
+				taskKey:    row.TaskKey,
+				txHash:     row.Transfer.TxHash,
+				eventIndex: row.Transfer.EventIndex,
+			})
+			continue
+		}
+		kept = append(kept, row)
+	}
+	m.transferRows = kept
+
+	cur := m.netCursors[chainNetworkID]
+	cur.reorgEvents++
+	if fromHeight == 0 {
+		delete(m.netCursors, chainNetworkID)
+		return nil
+	}
+	if prev, ok := m.blocks[ingestBlockKey{networkID: chainNetworkID, height: fromHeight - 1}]; ok {
+		cur.height = prev.Height
+		cur.hash = prev.Hash
+		m.netCursors[chainNetworkID] = cur
+	} else {
+		delete(m.netCursors, chainNetworkID)
+	}
+	return nil
+}
+
+// ListDecodedTransfers 按 (block_number DESC, id DESC) 执行 Keyset 游标分页查询。
+// ListDecodedTransfers executes keyset-paginated queries ordered by (block_number DESC, id DESC).
+func (m *IngestMemoryStore) ListDecodedTransfers(_ context.Context, filter model.DecodedTransferFilter) ([]model.StoredTransfer, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	limit := filter.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+
+	var matched []model.StoredTransfer
+	for _, row := range m.transferRows {
+		tr := row.Transfer
+		if filter.ChainNetworkID != 0 && tr.ChainNetworkID != filter.ChainNetworkID {
+			continue
+		}
+		if filter.TaskKey != "" && row.TaskKey != filter.TaskKey {
+			continue
+		}
+		if filter.TokenAddress != "" && tr.TokenAddress != filter.TokenAddress {
+			continue
+		}
+		if filter.Address != "" && tr.FromAddress != filter.Address && tr.ToAddress != filter.Address {
+			continue
+		}
+		if filter.HasCursor {
+			if tr.BlockHeight > filter.CursorBlock || (tr.BlockHeight == filter.CursorBlock && row.ID >= filter.CursorID) {
+				continue
+			}
+		}
+		matched = append(matched, row)
+	}
+
+	sort.Slice(matched, func(i, j int) bool {
+		if matched[i].Transfer.BlockHeight != matched[j].Transfer.BlockHeight {
+			return matched[i].Transfer.BlockHeight > matched[j].Transfer.BlockHeight
+		}
+		return matched[i].ID > matched[j].ID
+	})
+	if len(matched) > limit {
+		matched = matched[:limit]
+	}
+	return matched, nil
+}
+
+// Close 为空操作。
+// Close is a no-op.
+func (m *IngestMemoryStore) Close() error { return nil }

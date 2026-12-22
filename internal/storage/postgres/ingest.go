@@ -1,0 +1,363 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/big"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	coreerrors "github.com/yinfengjiujian/multi-chain-indexer/internal/core/errors"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/ports"
+	"github.com/yinfengjiujian/multi-chain-indexer/migrations"
+)
+
+// 编译期断言，确保 IngestPostgresStore 完整实现 ports.IngestStore 与 ports.QueryStore 接口。
+// Compile-time checks ensuring IngestPostgresStore implements ports.IngestStore and ports.QueryStore.
+var (
+	_ ports.IngestStore = (*IngestPostgresStore)(nil)
+	_ ports.QueryStore  = (*IngestPostgresStore)(nil)
+)
+
+// IngestPostgresStore 基于 V2 多链核心表实现原子批量写入、防混库校验与 ON DELETE CASCADE 分叉回滚。
+// IngestPostgresStore implements runner.IngestStore against the V2 multi-chain core schema.
+type IngestPostgresStore struct {
+	pool *pgxpool.Pool
+}
+
+// NewIngestPostgresStore 建立连接池并自动执行 V2 幂等建表脚本 migrations.CoreV2SQL。
+// NewIngestPostgresStore opens a pool and applies the idempotent V2 core schema migration.
+func NewIngestPostgresStore(ctx context.Context, dsn string) (*IngestPostgresStore, error) {
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("connect postgres: %w", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("ping postgres: %w", err)
+	}
+	if _, err := pool.Exec(ctx, migrations.CoreV2SQL); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("apply v2 core migration: %w", err)
+	}
+	return &IngestPostgresStore{pool: pool}, nil
+}
+
+// EnsureNetwork 注册或校验 chain_network 记录；若已存在但 chain_id 或 genesis_hash 冲突则报错阻断启动。
+// EnsureNetwork registers or verifies a chain_network row, returning ErrNetworkMismatch on identity conflict.
+func (p *IngestPostgresStore) EnsureNetwork(ctx context.Context, ident model.NetworkIdentity) (uint64, error) {
+	var id int64
+	var storedChainID, storedGenesis string
+	err := p.pool.QueryRow(ctx,
+		`INSERT INTO chain_network (chain_type, network, native_chain_id, genesis_hash)
+		 VALUES ($1, $2, $3, $4)
+		 ON CONFLICT (network) DO UPDATE SET network = EXCLUDED.network
+		 RETURNING id, native_chain_id, genesis_hash`,
+		string(ident.ChainType), ident.Network, ident.NativeChainID, strings.ToLower(ident.GenesisHash),
+	).Scan(&id, &storedChainID, &storedGenesis)
+	if err != nil {
+		return 0, fmt.Errorf("ensure network %q: %w", ident.Network, err)
+	}
+	if storedChainID != ident.NativeChainID {
+		return 0, fmt.Errorf("%w: network %q chain_id mismatch (db=%s rpc=%s)",
+			coreerrors.ErrNetworkMismatch, ident.Network, storedChainID, ident.NativeChainID)
+	}
+	if storedGenesis != "" && ident.GenesisHash != "" && !strings.EqualFold(storedGenesis, ident.GenesisHash) {
+		return 0, fmt.Errorf("%w: network %q genesis_hash mismatch (db=%s rpc=%s)",
+			coreerrors.ErrNetworkMismatch, ident.Network, storedGenesis, ident.GenesisHash)
+	}
+	return uint64(id), nil
+}
+
+// TryAdvisoryLock 尝试获取 PostgreSQL 会话级建议锁，防止多实例并发双写同一游标。
+// TryAdvisoryLock attempts to acquire a PostgreSQL session advisory lock to prevent duplicate writers.
+func (p *IngestPostgresStore) TryAdvisoryLock(ctx context.Context, lockKey int64) (bool, error) {
+	var acquired bool
+	if err := p.pool.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, lockKey).Scan(&acquired); err != nil {
+		return false, err
+	}
+	if !acquired {
+		return false, coreerrors.ErrLockHeld
+	}
+	return true, nil
+}
+
+// GetNetworkCursor 读取指定链网络当前已提交的最小共同游标进度。
+// GetNetworkCursor loads the committed tip height and hash for the given chain network.
+func (p *IngestPostgresStore) GetNetworkCursor(ctx context.Context, chainNetworkID uint64) (uint64, string, bool, error) {
+	var h int64
+	var hash string
+	err := p.pool.QueryRow(ctx,
+		`SELECT last_scanned_height, last_block_hash
+		 FROM indexer_cursor
+		 WHERE chain_network_id = $1
+		 ORDER BY last_scanned_height ASC
+		 LIMIT 1`,
+		int64(chainNetworkID),
+	).Scan(&h, &hash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, "", false, nil
+	}
+	if err != nil {
+		return 0, "", false, err
+	}
+	return uint64(h), hash, true, nil
+}
+
+// GetRawBlock 读取指定链网络与高度的规范区块摘要；未找到时返回 (nil, nil)。
+// GetRawBlock loads the canonical block summary at (chainNetworkID, height), returning (nil, nil) if absent.
+func (p *IngestPostgresStore) GetRawBlock(ctx context.Context, chainNetworkID uint64, height uint64) (*model.RawBlock, error) {
+	var rb model.RawBlock
+	var h, ts int64
+	var finality string
+	err := p.pool.QueryRow(ctx,
+		`SELECT block_number, block_hash, parent_hash, block_time, finality_status
+		 FROM chain_block
+		 WHERE chain_network_id = $1 AND block_number = $2 AND is_canonical = TRUE
+		 LIMIT 1`,
+		int64(chainNetworkID), int64(height),
+	).Scan(&h, &rb.Hash, &rb.ParentHash, &ts, &finality)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rb.ChainNetworkID = chainNetworkID
+	rb.Height = uint64(h)
+	rb.Timestamp = uint64(ts)
+	rb.Finality = model.FinalityStatus(finality)
+	return &rb, nil
+}
+
+// SaveIngestBatch 在单个 PostgreSQL 事务内幂等写入区块、最小交易/代币记录、转账记录与任务游标。
+// SaveIngestBatch atomically and idempotently persists blocks, tx/token rows, decoded transfers, and task cursors.
+func (p *IngestPostgresStore) SaveIngestBatch(ctx context.Context, chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	blockIDByHeight := make(map[uint64]int64, len(blocks))
+	for _, b := range blocks {
+		var blockID int64
+		if err := tx.QueryRow(ctx,
+			`INSERT INTO chain_block (chain_network_id, block_number, block_hash, parent_hash, block_time, is_canonical, finality_status)
+			 VALUES ($1, $2, $3, $4, $5, TRUE, $6)
+			 ON CONFLICT (chain_network_id, block_hash) DO UPDATE
+			 SET is_canonical = TRUE, finality_status = EXCLUDED.finality_status
+			 RETURNING id`,
+			int64(chainNetworkID), int64(b.Height), b.Hash, b.ParentHash, int64(b.Timestamp), string(b.Finality),
+		).Scan(&blockID); err != nil {
+			return fmt.Errorf("upsert chain_block %d: %w", b.Height, err)
+		}
+		blockIDByHeight[b.Height] = blockID
+	}
+
+	for _, c := range commits {
+		for _, rec := range c.Records {
+			tr := rec.Transfer
+			if tr == nil {
+				continue
+			}
+			blockID, ok := blockIDByHeight[tr.BlockHeight]
+			if !ok {
+				if err := tx.QueryRow(ctx,
+					`SELECT id FROM chain_block WHERE chain_network_id = $1 AND block_number = $2 AND is_canonical = TRUE LIMIT 1`,
+					int64(chainNetworkID), int64(tr.BlockHeight),
+				).Scan(&blockID); err != nil {
+					return fmt.Errorf("resolve block_id for height %d: %w", tr.BlockHeight, err)
+				}
+			}
+
+			var txID int64
+			if err := tx.QueryRow(ctx,
+				`INSERT INTO chain_transaction (chain_network_id, block_id, block_number, tx_hash, transaction_index, status)
+				 VALUES ($1, $2, $3, $4, $5, 'success')
+				 ON CONFLICT (chain_network_id, block_id, tx_hash) DO UPDATE SET tx_hash = EXCLUDED.tx_hash
+				 RETURNING id`,
+				int64(chainNetworkID), blockID, int64(tr.BlockHeight), tr.TxHash, int32(tr.TxIndex),
+			).Scan(&txID); err != nil {
+				return fmt.Errorf("upsert chain_transaction %s: %w", tr.TxHash, err)
+			}
+
+			var tokenID int64
+			if err := tx.QueryRow(ctx,
+				`INSERT INTO chain_token (chain_network_id, contract_address, token_type)
+				 VALUES ($1, $2, $3)
+				 ON CONFLICT (chain_network_id, contract_address) DO UPDATE SET updated_at = NOW()
+				 RETURNING id`,
+				int64(chainNetworkID), tr.TokenAddress, tokenTypeFromTransfer(tr.TransferType),
+			).Scan(&tokenID); err != nil {
+				return fmt.Errorf("upsert chain_token %s: %w", tr.TokenAddress, err)
+			}
+
+			amountStr := "0"
+			if tr.Amount != nil {
+				amountStr = tr.Amount.String()
+			}
+			if _, err := tx.Exec(ctx,
+				`INSERT INTO chain_transfer
+				 (chain_network_id, block_id, block_number, transaction_id, tx_hash, token_id, task_key,
+				  from_address, to_address, amount, transfer_type, event_index, decoder_name, decoder_version)
+				 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+				 ON CONFLICT (chain_network_id, task_key, transaction_id, event_index) DO NOTHING`,
+				int64(chainNetworkID), blockID, int64(tr.BlockHeight), txID, tr.TxHash, tokenID, c.TaskKey,
+				tr.FromAddress, tr.ToAddress, amountStr, string(tr.TransferType), tr.EventIndex,
+				tr.DecoderName, tr.DecoderVersion,
+			); err != nil {
+				return fmt.Errorf("insert chain_transfer %s#%s: %w", tr.TxHash, tr.EventIndex, err)
+			}
+		}
+
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO indexer_cursor (chain_network_id, task_key, last_scanned_height, last_block_hash, updated_at)
+			 VALUES ($1, $2, $3, $4, NOW())
+			 ON CONFLICT (chain_network_id, task_key) DO UPDATE
+			 SET last_scanned_height = EXCLUDED.last_scanned_height,
+			     last_block_hash = EXCLUDED.last_block_hash,
+			     updated_at = NOW()`,
+			int64(chainNetworkID), c.TaskKey, int64(c.LastBlock), c.LastHash,
+		); err != nil {
+			return fmt.Errorf("update indexer_cursor %q: %w", c.TaskKey, err)
+		}
+	}
+
+	return tx.Commit(ctx)
+}
+
+// RollbackNetworkFrom 删除指定链网络高度 >= fromHeight 的区块（级联清理交易与转账）并回退游标。
+// RollbackNetworkFrom deletes blocks >= fromHeight (cascading tx/transfer cleanup) and rewinds cursors.
+func (p *IngestPostgresStore) RollbackNetworkFrom(ctx context.Context, chainNetworkID uint64, fromHeight uint64) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM chain_block WHERE chain_network_id = $1 AND block_number >= $2`,
+		int64(chainNetworkID), int64(fromHeight),
+	); err != nil {
+		return fmt.Errorf("delete chain_block >= %d: %w", fromHeight, err)
+	}
+
+	if fromHeight == 0 {
+		if _, err := tx.Exec(ctx, `DELETE FROM indexer_cursor WHERE chain_network_id = $1`, int64(chainNetworkID)); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+
+	var prevHash string
+	err = tx.QueryRow(ctx,
+		`SELECT block_hash FROM chain_block WHERE chain_network_id = $1 AND block_number = $2 AND is_canonical = TRUE LIMIT 1`,
+		int64(chainNetworkID), int64(fromHeight-1),
+	).Scan(&prevHash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if _, delErr := tx.Exec(ctx, `DELETE FROM indexer_cursor WHERE chain_network_id = $1`, int64(chainNetworkID)); delErr != nil {
+			return delErr
+		}
+		return tx.Commit(ctx)
+	}
+	if err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(ctx,
+		`UPDATE indexer_cursor
+		 SET last_scanned_height = $2, last_block_hash = $3, reorg_events = reorg_events + 1, updated_at = NOW()
+		 WHERE chain_network_id = $1`,
+		int64(chainNetworkID), int64(fromHeight-1), prevHash,
+	); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// ListDecodedTransfers 按 (block_number DESC, id DESC) 执行 Keyset 游标分页查询。
+// ListDecodedTransfers runs keyset-paginated queries against chain_transfer ordered by (block_number DESC, id DESC).
+func (p *IngestPostgresStore) ListDecodedTransfers(ctx context.Context, filter model.DecodedTransferFilter) ([]model.StoredTransfer, error) {
+	limit := filter.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	conds := []string{"ct.chain_network_id = $1"}
+	args := []any{int64(filter.ChainNetworkID)}
+	if filter.TaskKey != "" {
+		args = append(args, filter.TaskKey)
+		conds = append(conds, fmt.Sprintf("ct.task_key = $%d", len(args)))
+	}
+	if filter.TokenAddress != "" {
+		args = append(args, filter.TokenAddress)
+		conds = append(conds, fmt.Sprintf("tk.contract_address = $%d", len(args)))
+	}
+	if filter.Address != "" {
+		args = append(args, filter.Address)
+		idx := len(args)
+		conds = append(conds, fmt.Sprintf("(ct.from_address = $%d OR ct.to_address = $%d)", idx, idx))
+	}
+	if filter.HasCursor {
+		args = append(args, int64(filter.CursorBlock), filter.CursorID)
+		conds = append(conds, fmt.Sprintf("(ct.block_number, ct.id) < ($%d, $%d)", len(args)-1, len(args)))
+	}
+	args = append(args, limit)
+	query := fmt.Sprintf(
+		`SELECT ct.id, ct.task_key, ct.block_number, ct.tx_hash, tk.contract_address, ct.from_address, ct.to_address,
+		        ct.amount::text, ct.transfer_type, ct.event_index, ct.decoder_name, ct.decoder_version
+		 FROM chain_transfer ct
+		 JOIN chain_token tk ON tk.id = ct.token_id
+		 WHERE %s
+		 ORDER BY ct.block_number DESC, ct.id DESC
+		 LIMIT $%d`,
+		strings.Join(conds, " AND "), len(args),
+	)
+
+	rows, err := p.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []model.StoredTransfer
+	for rows.Next() {
+		var rowID, blockNum int64
+		var taskKey, amountRaw, transferType string
+		tr := model.DecodedTransfer{ChainNetworkID: filter.ChainNetworkID}
+		if err := rows.Scan(&rowID, &taskKey, &blockNum, &tr.TxHash, &tr.TokenAddress, &tr.FromAddress, &tr.ToAddress,
+			&amountRaw, &transferType, &tr.EventIndex, &tr.DecoderName, &tr.DecoderVersion); err != nil {
+			return nil, err
+		}
+		tr.BlockHeight = uint64(blockNum)
+		tr.TransferType = model.TransferType(transferType)
+		if v, ok := new(big.Int).SetString(amountRaw, 10); ok {
+			tr.Amount = v
+		}
+		out = append(out, model.StoredTransfer{ID: rowID, TaskKey: taskKey, Transfer: tr})
+	}
+	return out, rows.Err()
+}
+
+// Close 关闭底层 PostgreSQL 连接池。
+// Close closes the underlying PostgreSQL connection pool.
+func (p *IngestPostgresStore) Close() error {
+	p.pool.Close()
+	return nil
+}
+
+// tokenTypeFromTransfer 将统一转账类型映射为 chain_token.token_type 标识。
+// tokenTypeFromTransfer maps model.TransferType to chain_token.token_type.
+func tokenTypeFromTransfer(t model.TransferType) string {
+	switch t {
+	case model.TransferTypeNative:
+		return "NATIVE"
+	case model.TransferTypeNFT:
+		return "ERC721"
+	default:
+		return "ERC20"
+	}
+}

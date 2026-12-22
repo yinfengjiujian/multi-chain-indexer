@@ -4,77 +4,67 @@
 
 [![CI](https://github.com/yinfengjiujian/multi-chain-indexer/actions/workflows/ci.yml/badge.svg)](https://github.com/yinfengjiujian/multi-chain-indexer/actions/workflows/ci.yml)
 
-An extensible **multi-chain indexing platform in Go** using **`go-ethereum` and PostgreSQL**. The **Ethereum Sepolia ERC-20** vertical slice is up and running with **resumable sync cursors, confirmation lag, idempotent writes, and atomic `parentHash`-based reorg rollback**, while the repository is evolving toward the V2 multi-chain architecture (**EVM / TRON / Solana**) with `Scope` filtering and versioned `Decoder` registries.
+An extensible **multi-chain indexing platform in Go** using **`go-ethereum` and PostgreSQL**, built around **resumable cursors, confirmation lag, idempotent atomic writes, single-fetch multi-task fan-out, and `parentHash`-based reorg rollback with depth safety guards**.
 
 ---
 
 ## Current Status
 
-- **Working (V1 Vertical Slice)**: Environment-based config, Sepolia RPC client and ERC-20 `Transfer` decoding, single-task confirmation-buffered sync loop with reorg rollback, PostgreSQL & in-memory stores (embedded `migrations/001_init.sql`), and stdlib `net/http` query/health API.
-- **Completed (V2 Foundation)**: Chain-agnostic models/interfaces/sentinel errors in `internal/core/{model,ports,errors}`, static registries in `internal/engine/registry` (`ChainRegistry`, `ScopeRegistry`, `DecoderRegistry`), full V2 package/directory skeleton, and YAML config templates in `configs/{config,test,production}.yaml`.
-- **Scaffolded (Pending Implementation)**: `internal/app`, YAML config loading, `internal/engine/{scope,finality,scheduler,backfill}`, split EVM subpackages (`client/planner/scanner/decoder/mapper/finality`), `api/{handler,middleware,router}`, `webhook`, `observability/*`, and Phase 2/3 `chains/{tron,solana}`.
+- **Phase 1 (EVM Sepolia Vertical Slice) complete — all legacy V1 code removed**:
+  - `internal/config/yaml.go`: Layered YAML loading (`configs/config.yaml` → `configs/{test|production}.yaml`), `${ENV_VAR}` expansion, and fail-fast validation.
+  - `internal/core/{model,ports,errors}`: Chain-agnostic models, `IngestStore` / `QueryStore` / `ChainAdapter` / `Scope` / `Decoder` contracts, and 6 sentinel errors.
+  - `internal/engine/{registry,scope,runner}`: Static registries, 4 built-in scopes (`full`/`contract`/`address`/`composite`), single-fetch multi-task fan-out `Ingestor`, and `ErrReorgTooDeep` guard.
+  - `internal/chains/evm/{client,planner,scanner,decoder,mapper,finality}`: Error classification & backoff retries, batched headers, range bisection, `erc20_transfer@v1` decoder, query plan merging, `finalized` head support, and reorg depth guard.
+  - `internal/storage/{postgres,memory}` + `migrations/001_init_core.sql`: 7 core multi-chain tables (`ON DELETE CASCADE`, `NUMERIC(78,0)`, keyset composite indexes, advisory lock, and `EnsureNetwork` mismatch guard).
+  - `internal/observability/{logging,metrics}`: `slog` text/json logger with URL redaction and zero-dependency Prometheus `/metrics`.
+  - `internal/api`: Stdlib `net/http` server exposing `/healthz`, `/metrics`, `/api/v1/status`, and `/api/v1/transfers` (keyset pagination).
+- **Scaffolded for Later Phases**: `internal/engine/{finality,scheduler,backfill}`, `api/{handler,middleware,router}`, `webhook`, and `chains/{tron,solana}` (Phase 2/3).
 
 ---
 
 ## Architecture
 
-### Current Runtime Flow
-
 ```mermaid
 flowchart LR
-    RPC["Ethereum Sepolia RPC"] -->|Headers / FilterLogs| Chain["internal/chains/evm (ethclient + ABI Decode)"]
-    Chain --> Indexer["internal/engine/runner (Backfill + Confirmations + Reorg)"]
-    Indexer -->|Atomic Tx| Store["internal/storage/{postgres,memory}"]
-    API["internal/api (net/http REST)"] --> Store
-    API --> Chain
-    Client["Apps / Analytics"] --> API
+    RPC["EVM JSON-RPC"] --> Client["chains/evm/client (Retry + Batch)"]
+    Client --> Scanner["chains/evm/scanner (Bisect)"]
+    Scanner --> Ingestor["engine/runner/Ingestor (Plan Merge + Fan-Out)"]
+    Ingestor --> Scope["engine/scope + evm/decoder"]
+    Ingestor -->|Atomic Tx| Store["storage/{postgres,memory}"]
+    API["internal/api (net/http + Keyset + /metrics)"] --> Store
+    API --> Client
 ```
 
-### Repository Layout (V2 Target Skeleton)
+### Repository Layout
 
 ```text
 multi-chain-indexer/
-├── cmd/indexer/                 # Entrypoint (current V1 wiring)
-├── configs/                     # config / test / production YAML templates (not wired yet)
+├── cmd/indexer/                 # Entrypoint (--mode=all|indexer|api --config=configs/test.yaml)
+├── configs/                     # config.yaml / test.yaml / production.yaml
 ├── internal/
-│   ├── app/                     # [scaffold] Application wiring & startup checks
-│   ├── config/                  # Environment-based config loader
-│   ├── core/
-│   │   ├── model/               # Unified V2 models + V1 Block/TransferEvent types
-│   │   ├── ports/               # V2 contracts + V1 ChainClient/Store interfaces
-│   │   └── errors/              # Shared sentinel error categories
+│   ├── app/                     # Mode parsing, registry wiring, identity check & task binding
+│   ├── config/                  # Layered YAML config loader & fail-fast validation
+│   ├── core/{model,ports,errors}/
 │   ├── engine/
 │   │   ├── registry/            # Static Chain / Scope / Decoder registries
-│   │   ├── runner/              # Confirmation-lagged sync & parentHash reorg rollback
-│   │   ├── scope/               # [scaffold] Built-in scopes (full/contract/address/composite)
-│   │   ├── finality/            # [scaffold] Shared reorg depth guard & finality coordinator
-│   │   ├── scheduler/           # [scaffold] Multi-network, multi-task scheduler
-│   │   └── backfill/            # [scaffold] Isolated low-rate historical backfill worker
+│   │   ├── scope/               # full / contract / address / composite
+│   │   ├── runner/              # Single-fetch multi-task fan-out Ingestor
+│   │   ├── finality/            # [scaffold]
+│   │   ├── scheduler/           # [scaffold]
+│   │   └── backfill/            # [scaffold]
 │   ├── chains/
-│   │   ├── evm/                 # ethclient.go + [scaffold] client/planner/scanner/decoder/mapper/finality
-│   │   ├── tron/                # [reserved] Phase 2 TRON adapter
-│   │   └── solana/              # [reserved] Phase 3 Solana adapter
-│   ├── storage/
-│   │   ├── postgres/            # pgx/v5 PostgreSQL store (uses embedded migrations/)
-│   │   └── memory/              # In-memory store for tests & dry runs
-│   ├── api/                     # server.go (net/http) + [scaffold] handler/middleware/router
-│   ├── webhook/                 # [scaffold] Watched-address webhook delivery & retries
-│   └── observability/           # [scaffold] logging / metrics
-├── migrations/                  # Embedded idempotent SQL (001_init.sql + embed.go)
-├── deployments/                 # [scaffold] test / production deployment notes
-├── tests/                       # [scaffold] integration / fixtures directories
-└── docs/                        # Architecture design, data model spec & roadmap
+│   │   ├── evm/{client,planner,scanner,decoder,mapper,finality}/
+│   │   ├── tron/                # [reserved] Phase 2
+│   │   └── solana/              # [reserved] Phase 3
+│   ├── storage/{postgres,memory}/
+│   ├── api/                     # server.go (/healthz /metrics /api/v1/*)
+│   ├── webhook/                 # [scaffold]
+│   └── observability/{logging,metrics}/
+├── migrations/                  # 001_init_core.sql + embed.go
+├── deployments/                 # [scaffold] test / production
+├── tests/                       # [scaffold] integration / fixtures
+└── docs/                        # Multi-chain architecture blueprint
 ```
-
----
-
-## Key Features (Implemented)
-
-- **Standard ERC-20 `Transfer` Indexing**: Filters `keccak256("Transfer(address,address,uint256)")`, ignoring ERC-721 (4 topics) and `Removed` logs.
-- **Confirmation Lag & Resumable Cursors**: Tracks `latest - CONFIRMATIONS` and persists progress in `sync_cursors` for seamless restarts.
-- **Idempotent Storage**: Primary key `(block_number, log_index)` with `ON CONFLICT DO NOTHING` and `NUMERIC(78, 0)` for exact `uint256` precision.
-- **Automatic Reorg Detection & Rollback**: Verifies tip and `parentHash` continuity against the canonical chain; on mismatch, walks back to the common ancestor and deletes forked blocks in one transaction (`ON DELETE CASCADE` clears orphaned transfers), then re-indexes the canonical branch.
-- **Cleanly Testable**: Abstracted `ports.ChainClient` and `ports.Store` interfaces with an in-memory store for fast `-race` unit testing without external services.
 
 ---
 
@@ -84,15 +74,16 @@ multi-chain-indexer/
 
 ```bash
 cp .env.example .env
-# Optional: set your Sepolia RPC_URL (Alchemy/Infura) and CONTRACT_ADDRESSES in .env
+# Optional: set SEPOLIA_RPC_URL in .env
 docker compose up --build -d
 ```
 
-### Option 2: Run Locally (In-Memory Dry Run)
+### Option 2: Run Locally (In-Memory)
 
 ```bash
 go test -count=1 -race -cover ./...
-RPC_URL=https://ethereum-sepolia-rpc.publicnode.com DATABASE_URL="" go run ./cmd/indexer
+SEPOLIA_RPC_URL=https://ethereum-sepolia-rpc.publicnode.com TEST_DATABASE_DSN="" \
+  go run ./cmd/indexer --config configs/test.yaml
 ```
 
 ### Verification Commands
@@ -107,14 +98,14 @@ docker compose config -q
 
 ---
 
-## REST API (Current)
+## REST API
 
 | Endpoint | Description |
-|---|---|
+| --- | --- |
 | `GET /healthz` | Liveness check |
-| `GET /status` | Sync cursor, indexed block/transfer counts, chain head & lag |
-| `GET /transfers?token=&address=&limit=&offset=` | Paginated ERC-20 transfer history |
-| `GET /address/{address}/transfers?token=&limit=&offset=` | Transfers involving a specific address |
+| `GET /metrics` | Prometheus 0.0.4 text-format metrics |
+| `GET /api/v1/status` | Network cursor tip, chain head & lag |
+| `GET /api/v1/transfers?task_key=&token=&address=&limit=&cursor_block=&cursor_id=` | Keyset-paginated decoded transfer history |
 
 ---
 

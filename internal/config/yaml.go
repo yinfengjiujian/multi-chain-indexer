@@ -1,0 +1,312 @@
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	coreerrors "github.com/yinfengjiujian/multi-chain-indexer/internal/core/errors"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
+	"gopkg.in/yaml.v3"
+)
+
+// envPlaceholderRE 匹配 ${ENV_VAR} 占位符，避免误替换密码中的普通 $ 字符。
+// envPlaceholderRE matches ${ENV_VAR} placeholders so literal $ characters in secrets are preserved.
+var envPlaceholderRE = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// AppConfig 封装 V2 多环境多链 YAML 配置（支持基础默认层 + 环境层 + 环境变量占位符展开）。
+// AppConfig holds the V2 multi-environment, multi-chain YAML configuration with layered loading and env placeholder expansion.
+type AppConfig struct {
+	Environment model.Environment `yaml:"environment"`
+	Database    DatabaseConfig    `yaml:"database"`
+	Server      ServerConfig      `yaml:"server"`
+	Logging     LoggingConfig     `yaml:"logging"`
+	Chains      []ChainConfig     `yaml:"chains"`
+}
+
+// DatabaseConfig 描述 PostgreSQL 连接池与连接串配置。
+// DatabaseConfig defines PostgreSQL connection string and pool settings.
+type DatabaseConfig struct {
+	DSN             string        `yaml:"dsn"`
+	MaxOpenConns    int           `yaml:"max_open_conns"`
+	MaxIdleConns    int           `yaml:"max_idle_conns"`
+	ConnMaxLifetime time.Duration `yaml:"conn_max_lifetime"`
+}
+
+// ServerConfig 描述 HTTP API 服务监听与超时配置。
+// ServerConfig defines HTTP API listen address and timeout settings.
+type ServerConfig struct {
+	Addr         string        `yaml:"addr"`
+	ReadTimeout  time.Duration `yaml:"read_timeout"`
+	WriteTimeout time.Duration `yaml:"write_timeout"`
+}
+
+// LoggingConfig 描述日志级别与输出格式（text 或 json）。
+// LoggingConfig defines log verbosity level and output format (text or json).
+type LoggingConfig struct {
+	Level  string `yaml:"level"`
+	Format string `yaml:"format"`
+}
+
+// ChainConfig 描述单条链网络的适配器连接参数、最终性策略与挂载任务列表。
+// ChainConfig defines adapter connectivity, finality policy, and tasks for a single chain network.
+type ChainConfig struct {
+	Key              string          `yaml:"key"`
+	Adapter          model.ChainType `yaml:"adapter"`
+	Enabled          bool            `yaml:"enabled"`
+	RPCURL           string          `yaml:"rpc_url"`
+	ExpectedChainID  string          `yaml:"expected_chain_id"`
+	Commitment       string          `yaml:"commitment"`
+	Confirmations    uint64          `yaml:"confirmations"`
+	UseFinalizedHead bool            `yaml:"use_finalized_head"`
+	MaxReorgDepth    uint64          `yaml:"max_reorg_depth"`
+	BatchSize        uint64          `yaml:"batch_size"`
+	HeaderBatchSize  uint64          `yaml:"header_batch_size"`
+	PollInterval     time.Duration   `yaml:"poll_interval"`
+	RPCTimeout       time.Duration   `yaml:"rpc_timeout"`
+	RPCMaxRetries    int             `yaml:"rpc_max_retries"`
+	Tasks            []TaskConfig    `yaml:"tasks"`
+}
+
+// TaskConfig 描述挂在某条链网络下的单个索引任务配置。
+// TaskConfig defines a single indexing task attached to a chain network.
+type TaskConfig struct {
+	TaskKey        string         `yaml:"task_key"`
+	Decoder        string         `yaml:"decoder"`
+	DecoderVersion string         `yaml:"decoder_version"`
+	Scope          string         `yaml:"scope"`
+	ScopeParams    map[string]any `yaml:"scope_params"`
+	StartBlock     uint64         `yaml:"start_block"`
+	Enabled        bool           `yaml:"enabled"`
+}
+
+// defaultAppConfig 提供合理的跨环境基础默认值，避免零值结构体导致误配。
+// defaultAppConfig provides safe baseline defaults before YAML layers are applied.
+func defaultAppConfig() AppConfig {
+	return AppConfig{
+		Database: DatabaseConfig{
+			MaxOpenConns:    20,
+			MaxIdleConns:    5,
+			ConnMaxLifetime: 30 * time.Minute,
+		},
+		Server: ServerConfig{
+			Addr:         ":18080",
+			ReadTimeout:  10 * time.Second,
+			WriteTimeout: 15 * time.Second,
+		},
+		Logging: LoggingConfig{
+			Level:  "info",
+			Format: "text",
+		},
+	}
+}
+
+// LoadYAML 按顺序加载基础配置（可选）与环境配置，展开 ${ENV_VAR} 占位符并执行 Fail-Fast 校验。
+// LoadYAML loads an optional base YAML file followed by an environment YAML file, expands ${ENV_VAR} placeholders, and validates fail-fast.
+func LoadYAML(basePath, envPath string) (AppConfig, error) {
+	if strings.TrimSpace(envPath) == "" {
+		return AppConfig{}, fmt.Errorf("%w: environment config path must not be empty", coreerrors.ErrFatalConfig)
+	}
+
+	cfg := defaultAppConfig()
+	if strings.TrimSpace(basePath) != "" {
+		if err := loadYAMLInto(basePath, &cfg); err != nil {
+			return AppConfig{}, err
+		}
+	}
+	if err := loadYAMLInto(envPath, &cfg); err != nil {
+		return AppConfig{}, err
+	}
+
+	cfg.expandPlaceholders()
+	if err := cfg.Validate(); err != nil {
+		return AppConfig{}, err
+	}
+	return cfg, nil
+}
+
+// loadYAMLInto 读取指定 YAML 文件并以 KnownFields 严格模式合并到 dst 中。
+// loadYAMLInto reads a YAML file and strictly unmarshals it into dst with unknown-field rejection.
+func loadYAMLInto(path string, dst *AppConfig) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("%w: read config %q: %v", coreerrors.ErrFatalConfig, path, err)
+	}
+
+	// KnownFields(true) 可第一时间发现 YAML 拼写错误，防止配置静默失效。
+	// KnownFields(true) catches typos in YAML keys immediately instead of silently ignoring them.
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(dst); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%w: parse config %q: %v", coreerrors.ErrFatalConfig, path, err)
+	}
+	return nil
+}
+
+// expandPlaceholders 仅在 YAML 解析完成后展开敏感与连接字段中的 ${ENV_VAR}，避免破坏 YAML 语法或注入。
+// expandPlaceholders expands ${ENV_VAR} tokens after YAML parsing to avoid syntax breakage or YAML injection.
+func (c *AppConfig) expandPlaceholders() {
+	c.Database.DSN = strings.TrimSpace(expandEnvBraces(c.Database.DSN))
+	c.Server.Addr = strings.TrimSpace(expandEnvBraces(c.Server.Addr))
+	c.Logging.Level = strings.ToLower(strings.TrimSpace(expandEnvBraces(c.Logging.Level)))
+	c.Logging.Format = strings.ToLower(strings.TrimSpace(expandEnvBraces(c.Logging.Format)))
+	for i := range c.Chains {
+		c.Chains[i].RPCURL = strings.TrimSpace(expandEnvBraces(c.Chains[i].RPCURL))
+		c.Chains[i].ExpectedChainID = strings.TrimSpace(expandEnvBraces(c.Chains[i].ExpectedChainID))
+	}
+}
+
+// expandEnvBraces 将字符串中的 ${NAME} 替换为对应环境变量值（未设置时替换为空串）。
+// expandEnvBraces replaces ${NAME} tokens with their environment variable values (empty string if unset).
+func expandEnvBraces(s string) string {
+	return envPlaceholderRE.ReplaceAllStringFunc(s, func(match string) string {
+		name := match[2 : len(match)-1]
+		return os.Getenv(name)
+	})
+}
+
+// Validate 执行启动期 Fail-Fast 强校验；错误信息绝不回显 DSN 或 RPC URL 明文。
+// Validate enforces fail-fast startup rules without ever echoing raw DSN or RPC URL values.
+func (c *AppConfig) Validate() error {
+	if c.Environment != model.EnvTest && c.Environment != model.EnvProduction {
+		return fmt.Errorf("%w: invalid environment %q (must be %q or %q)",
+			coreerrors.ErrFatalConfig, c.Environment, model.EnvTest, model.EnvProduction)
+	}
+	if appEnv := strings.TrimSpace(os.Getenv("APP_ENV")); appEnv != "" && model.Environment(appEnv) != c.Environment {
+		return fmt.Errorf("%w: APP_ENV=%q conflicts with config environment=%q",
+			coreerrors.ErrFatalConfig, appEnv, c.Environment)
+	}
+
+	if err := c.validateDatabase(); err != nil {
+		return err
+	}
+	if err := c.validateServer(); err != nil {
+		return err
+	}
+	if err := c.validateLogging(); err != nil {
+		return err
+	}
+	return c.validateChains()
+}
+
+// validateDatabase 校验数据库连接池参数及生产环境 DSN 必填红线。
+// validateDatabase checks connection pool bounds and requires a non-empty DSN in production.
+func (c *AppConfig) validateDatabase() error {
+	if c.Environment == model.EnvProduction && c.Database.DSN == "" {
+		return fmt.Errorf("%w: database.dsn must not be empty in production", coreerrors.ErrFatalConfig)
+	}
+	if c.Database.MaxOpenConns < 0 || c.Database.MaxIdleConns < 0 {
+		return fmt.Errorf("%w: database pool connection counts must be >= 0", coreerrors.ErrFatalConfig)
+	}
+	if c.Database.MaxOpenConns > 0 && c.Database.MaxIdleConns > c.Database.MaxOpenConns {
+		return fmt.Errorf("%w: database.max_idle_conns (%d) must not exceed max_open_conns (%d)",
+			coreerrors.ErrFatalConfig, c.Database.MaxIdleConns, c.Database.MaxOpenConns)
+	}
+	if c.Database.ConnMaxLifetime < 0 {
+		return fmt.Errorf("%w: database.conn_max_lifetime must be >= 0", coreerrors.ErrFatalConfig)
+	}
+	return nil
+}
+
+// validateServer 校验 HTTP 监听地址和读写超时参数。
+// validateServer checks the HTTP listen address and read/write timeouts.
+func (c *AppConfig) validateServer() error {
+	if c.Server.Addr == "" {
+		return fmt.Errorf("%w: server.addr must not be empty", coreerrors.ErrFatalConfig)
+	}
+	if c.Server.ReadTimeout <= 0 || c.Server.WriteTimeout <= 0 {
+		return fmt.Errorf("%w: server.read_timeout and server.write_timeout must be > 0", coreerrors.ErrFatalConfig)
+	}
+	return nil
+}
+
+// validateLogging 校验日志级别和格式枚举值。
+// validateLogging checks log level and format against allowed values.
+func (c *AppConfig) validateLogging() error {
+	switch c.Logging.Level {
+	case "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("%w: invalid logging.level %q", coreerrors.ErrFatalConfig, c.Logging.Level)
+	}
+	switch c.Logging.Format {
+	case "text", "json":
+	default:
+		return fmt.Errorf("%w: invalid logging.format %q (must be text or json)", coreerrors.ErrFatalConfig, c.Logging.Format)
+	}
+	return nil
+}
+
+// validateChains 校验链网络唯一性、适配器类型、启用链必填项以及任务唯一性。
+// validateChains checks chain key uniqueness, adapter types, required enabled-chain fields, and task key uniqueness.
+func (c *AppConfig) validateChains() error {
+	seenChains := make(map[string]struct{}, len(c.Chains))
+	seenTasks := make(map[string]struct{})
+
+	for _, ch := range c.Chains {
+		key := strings.TrimSpace(ch.Key)
+		if key == "" {
+			return fmt.Errorf("%w: chain key must not be empty", coreerrors.ErrFatalConfig)
+		}
+		if _, dup := seenChains[key]; dup {
+			return fmt.Errorf("%w: duplicate chain key %q", coreerrors.ErrFatalConfig, key)
+		}
+		seenChains[key] = struct{}{}
+
+		switch ch.Adapter {
+		case model.ChainTypeEVM, model.ChainTypeTRON, model.ChainTypeSolana:
+		default:
+			return fmt.Errorf("%w: chain %q has unsupported adapter %q", coreerrors.ErrFatalConfig, key, ch.Adapter)
+		}
+
+		if ch.Enabled {
+			if err := validateEnabledChain(key, ch); err != nil {
+				return err
+			}
+		}
+
+		for _, task := range ch.Tasks {
+			tk := strings.TrimSpace(task.TaskKey)
+			if tk == "" {
+				return fmt.Errorf("%w: chain %q has task with empty task_key", coreerrors.ErrFatalConfig, key)
+			}
+			if _, dup := seenTasks[tk]; dup {
+				return fmt.Errorf("%w: duplicate task_key %q", coreerrors.ErrFatalConfig, tk)
+			}
+			seenTasks[tk] = struct{}{}
+
+			if strings.TrimSpace(task.Decoder) == "" || strings.TrimSpace(task.DecoderVersion) == "" {
+				return fmt.Errorf("%w: task %q must specify decoder and decoder_version", coreerrors.ErrFatalConfig, tk)
+			}
+			if strings.TrimSpace(task.Scope) == "" {
+				return fmt.Errorf("%w: task %q must specify scope", coreerrors.ErrFatalConfig, tk)
+			}
+		}
+	}
+	return nil
+}
+
+// validateEnabledChain 校验已启用链网络的 RPC 地址、防混库标识与轮询/批量参数。
+// validateEnabledChain validates RPC endpoint, chain identity expectation, and batch/polling fields for an enabled chain.
+func validateEnabledChain(key string, ch ChainConfig) error {
+	if ch.RPCURL == "" {
+		return fmt.Errorf("%w: enabled chain %q must have non-empty rpc_url", coreerrors.ErrFatalConfig, key)
+	}
+	if ch.Adapter == model.ChainTypeEVM && ch.ExpectedChainID == "" {
+		return fmt.Errorf("%w: enabled evm chain %q must set expected_chain_id", coreerrors.ErrFatalConfig, key)
+	}
+	if ch.BatchSize == 0 || ch.HeaderBatchSize == 0 {
+		return fmt.Errorf("%w: enabled chain %q batch_size and header_batch_size must be > 0", coreerrors.ErrFatalConfig, key)
+	}
+	if ch.PollInterval <= 0 || ch.RPCTimeout <= 0 {
+		return fmt.Errorf("%w: enabled chain %q poll_interval and rpc_timeout must be > 0", coreerrors.ErrFatalConfig, key)
+	}
+	if ch.RPCMaxRetries < 0 {
+		return fmt.Errorf("%w: enabled chain %q rpc_max_retries must be >= 0", coreerrors.ErrFatalConfig, key)
+	}
+	return nil
+}

@@ -14,8 +14,11 @@ RUN apk add --no-cache ca-certificates wget \
     && addgroup -S indexer \
     && adduser -S -G indexer indexer
 
+WORKDIR /app
 COPY --from=builder /out/multi-chain-indexer /usr/local/bin/multi-chain-indexer
+COPY --from=builder /src/configs /app/configs
 
 USER indexer
-EXPOSE 8080
+EXPOSE 18080
 ENTRYPOINT ["/usr/local/bin/multi-chain-indexer"]
+CMD ["--base-config", "/app/configs/config.yaml", "--config", "/app/configs/test.yaml"]

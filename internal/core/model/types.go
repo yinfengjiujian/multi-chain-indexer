@@ -145,3 +145,33 @@ type DecodedRecord struct {
 	Extension  any
 	DecoderKey string
 }
+
+// TaskCommit 封装单个索引任务在本轮批次中产出的解码记录与新游标进度。
+// TaskCommit carries the decoded records and updated cursor tip for one indexing task in a batch.
+type TaskCommit struct {
+	TaskKey   string
+	Records   []DecodedRecord
+	LastBlock uint64
+	LastHash  string
+}
+
+// DecodedTransferFilter 定义 Keyset 游标分页查询转账记录的筛选参数。
+// DecodedTransferFilter defines filter and keyset pagination parameters for decoded transfer queries.
+type DecodedTransferFilter struct {
+	ChainNetworkID uint64
+	TaskKey        string
+	Address        string
+	TokenAddress   string
+	Limit          int
+	CursorBlock    uint64
+	CursorID       int64
+	HasCursor      bool
+}
+
+// StoredTransfer 表示带单调自增 ID 的已存储转账记录，供 Keyset 游标稳定翻页。
+// StoredTransfer represents a persisted decoded transfer with a monotonic ID for stable keyset pagination.
+type StoredTransfer struct {
+	ID       int64
+	TaskKey  string
+	Transfer DecodedTransfer
+}

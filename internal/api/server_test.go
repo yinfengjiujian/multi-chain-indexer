@@ -3,33 +3,59 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/observability/metrics"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/storage/memory"
 )
 
-// TestAPIEndpoints 验证 /healthz、/status 与 /address/{address}/transfers 接口的响应。
-// TestAPIEndpoints verifies responses for /healthz, /status, and /address/{address}/transfers endpoints.
+// TestAPIEndpoints 验证 /healthz、/metrics、/api/v1/status 与 /api/v1/transfers Keyset 分页接口。
+// TestAPIEndpoints verifies /healthz, /metrics, /api/v1/status, and /api/v1/transfers keyset pagination.
 func TestAPIEndpoints(t *testing.T) {
 	ctx := context.Background()
-	mem := memory.NewMemoryStore()
+	mem := memory.NewIngestMemoryStore()
+	netID, err := mem.EnsureNetwork(ctx, model.NetworkIdentity{
+		ChainType: model.ChainTypeEVM, Network: "ethereum-sepolia", NativeChainID: "11155111",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	alice := "0x1111111111111111111111111111111111111111"
 	bob := "0x2222222222222222222222222222222222222222"
 	tok := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-	if err := mem.SaveBatch(ctx, "test", []model.Block{
-		{Number: 10, Hash: "0xh10", ParentHash: "0xh9", Timestamp: 1000},
-	}, []model.TransferEvent{
-		{BlockNumber: 10, BlockHash: "0xh10", TxHash: "0xt1", LogIndex: 0, Token: tok, From: alice, To: bob, Amount: big.NewInt(500), AmountRaw: "500"},
-	}, 0); err != nil {
+	if err := mem.SaveIngestBatch(ctx, netID, []model.RawBlock{
+		{ChainNetworkID: netID, Height: 10, Hash: "0xh10", ParentHash: "0xh9", Timestamp: 1000},
+		{ChainNetworkID: netID, Height: 11, Hash: "0xh11", ParentHash: "0xh10", Timestamp: 1012},
+	}, []model.TaskCommit{
+		{
+			TaskKey: "erc20_all", LastBlock: 11, LastHash: "0xh11",
+			Records: []model.DecodedRecord{
+				{Kind: "erc20_transfer", Transfer: &model.DecodedTransfer{
+					ChainNetworkID: netID, BlockHeight: 10, TxHash: "0xt1", EventIndex: "0",
+					TokenAddress: tok, FromAddress: alice, ToAddress: bob, Amount: big.NewInt(500),
+					TransferType: model.TransferTypeToken, DecoderName: "erc20_transfer", DecoderVersion: "v1",
+				}},
+				{Kind: "erc20_transfer", Transfer: &model.DecodedTransfer{
+					ChainNetworkID: netID, BlockHeight: 11, TxHash: "0xt2", EventIndex: "0",
+					TokenAddress: tok, FromAddress: bob, ToAddress: alice, Amount: big.NewInt(200),
+					TransferType: model.TransferTypeToken, DecoderName: "erc20_transfer", DecoderVersion: "v1",
+				}},
+			},
+		},
+	}); err != nil {
 		t.Fatal(err)
 	}
 
-	srv := NewServer(mem, nil, "test").Handler()
+	reg := metrics.NewRegistry()
+	reg.SetGauge("indexer_up", 1)
+	srv := NewServer(mem, nil, netID).WithMetrics(reg.Handler()).Handler()
 
 	// /healthz
 	rec := httptest.NewRecorder()
@@ -38,45 +64,74 @@ func TestAPIEndpoints(t *testing.T) {
 		t.Fatalf("healthz code=%d", rec.Code)
 	}
 
-	// /status
+	// /metrics
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK || len(rec.Body.Bytes()) == 0 {
+		t.Fatalf("metrics code=%d", rec.Code)
+	}
+
+	// /api/v1/status
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/status", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status code=%d", rec.Code)
 	}
-	var st struct {
-		Blocks    int64 `json:"blocks"`
-		Transfers int64 `json:"transfers"`
+	var statusResp struct {
+		Synced    bool   `json:"synced"`
+		LastBlock uint64 `json:"lastBlock"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+	if err := json.Unmarshal(rec.Body.Bytes(), &statusResp); err != nil {
 		t.Fatal(err)
 	}
-	if st.Blocks != 1 || st.Transfers != 1 {
-		t.Fatalf("unexpected stats: %+v", st)
+	if !statusResp.Synced || statusResp.LastBlock != 11 {
+		t.Fatalf("unexpected status: %+v", statusResp)
 	}
 
-	// 测试 /address/{addr}/transfers 非法地址
-	// /address/{addr}/transfers invalid address
+	// /api/v1/transfers 第一页（limit=1）
+	// /api/v1/transfers page 1 (limit=1)
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/address/bad/transfers", nil))
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for invalid address, got %d", rec.Code)
-	}
-
-	// 测试 /address/{addr}/transfers 合法地址
-	// /address/{addr}/transfers valid address
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/address/"+alice+"/transfers", nil))
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/transfers?limit=1", nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("address transfers code=%d body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("transfers page1 code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	var res struct {
-		Count int `json:"count"`
+	var page1 struct {
+		Count           int           `json:"count"`
+		NextCursorBlock uint64        `json:"nextCursorBlock"`
+		NextCursorID    int64         `json:"nextCursorId"`
+		Items           []transferDTO `json:"items"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+	if err := json.Unmarshal(rec.Body.Bytes(), &page1); err != nil {
 		t.Fatal(err)
 	}
-	if res.Count != 1 {
-		t.Fatalf("expected 1 transfer, got %d", res.Count)
+	if page1.Count != 1 || page1.Items[0].TxHash != "0xt2" {
+		t.Fatalf("unexpected page1: %+v", page1)
+	}
+
+	// /api/v1/transfers 第二页（Keyset 游标）
+	// /api/v1/transfers page 2 via keyset cursor
+	url2 := fmt.Sprintf("/api/v1/transfers?limit=1&cursor_block=%d&cursor_id=%d", page1.NextCursorBlock, page1.NextCursorID)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, url2, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("transfers page2 code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var page2 struct {
+		Count int           `json:"count"`
+		Items []transferDTO `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &page2); err != nil {
+		t.Fatal(err)
+	}
+	if page2.Count != 1 || page2.Items[0].TxHash != "0xt1" {
+		t.Fatalf("unexpected page2: %+v", page2)
+	}
+
+	// 非法游标应返回 400
+	// Invalid cursor returns 400
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/transfers?cursor_block=bad&cursor_id=1", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid cursor, got %d", rec.Code)
 	}
 }

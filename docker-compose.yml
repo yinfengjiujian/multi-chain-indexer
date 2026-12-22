@@ -6,13 +6,13 @@ services:
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-indexer}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-indexer}
-      POSTGRES_DB: ${POSTGRES_DB:-eth_indexer}
+      POSTGRES_DB: ${POSTGRES_DB:-multi_chain_indexer}
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-15432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-indexer} -d ${POSTGRES_DB:-eth_indexer}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-indexer} -d ${POSTGRES_DB:-multi_chain_indexer}"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -24,19 +24,13 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      RPC_URL: ${RPC_URL:-https://ethereum-sepolia-rpc.publicnode.com}
-      CONTRACT_ADDRESSES: ${CONTRACT_ADDRESSES:-}
-      START_BLOCK: ${START_BLOCK:-0}
-      CONFIRMATIONS: ${CONFIRMATIONS:-6}
-      BATCH_SIZE: ${BATCH_SIZE:-100}
-      POLL_INTERVAL: ${POLL_INTERVAL:-5s}
-      DATABASE_URL: postgres://${POSTGRES_USER:-indexer}:${POSTGRES_PASSWORD:-indexer}@postgres:5432/${POSTGRES_DB:-eth_indexer}?sslmode=disable
-      HTTP_ADDR: :8080
-      CURSOR_NAME: ${CURSOR_NAME:-sepolia-erc20}
+      APP_ENV: test
+      SEPOLIA_RPC_URL: ${SEPOLIA_RPC_URL:-https://ethereum-sepolia-rpc.publicnode.com}
+      TEST_DATABASE_DSN: postgres://${POSTGRES_USER:-indexer}:${POSTGRES_PASSWORD:-indexer}@postgres:5432/${POSTGRES_DB:-multi_chain_indexer}?sslmode=disable
     ports:
-      - "127.0.0.1:${HTTP_PORT:-18080}:8080"
+      - "127.0.0.1:${HTTP_PORT:-18080}:18080"
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:18080/healthz"]
       interval: 10s
       timeout: 3s
       retries: 5

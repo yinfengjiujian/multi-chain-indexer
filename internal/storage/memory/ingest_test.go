@@ -1,0 +1,84 @@
+package memory
+
+import (
+	"context"
+	"errors"
+	"math/big"
+	"testing"
+
+	coreerrors "github.com/yinfengjiujian/multi-chain-indexer/internal/core/errors"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
+)
+
+// TestIngestMemoryStoreIdempotencyKeysetAndRollback 验证防混库、幂等写入、Keyset 翻页与分叉回滚。
+// TestIngestMemoryStoreIdempotencyKeysetAndRollback verifies network mismatch check, idempotency, keyset paging, and rollback.
+func TestIngestMemoryStoreIdempotencyKeysetAndRollback(t *testing.T) {
+	ctx := context.Background()
+	st := NewIngestMemoryStore()
+
+	netID, err := st.EnsureNetwork(ctx, model.NetworkIdentity{
+		ChainType: model.ChainTypeEVM, Network: "ethereum-sepolia", NativeChainID: "11155111", GenesisHash: "0xgen",
+	})
+	if err != nil || netID != 1 {
+		t.Fatalf("unexpected EnsureNetwork: id=%d err=%v", netID, err)
+	}
+	if _, err := st.EnsureNetwork(ctx, model.NetworkIdentity{
+		ChainType: model.ChainTypeEVM, Network: "ethereum-sepolia", NativeChainID: "1",
+	}); !errors.Is(err, coreerrors.ErrNetworkMismatch) {
+		t.Fatalf("expected ErrNetworkMismatch, got %v", err)
+	}
+
+	blocks := []model.RawBlock{
+		{ChainNetworkID: netID, Height: 10, Hash: "0xh10", ParentHash: "0xh9"},
+		{ChainNetworkID: netID, Height: 11, Hash: "0xh11", ParentHash: "0xh10"},
+	}
+	mkRec := func(h uint64, tx, idx string) model.DecodedRecord {
+		return model.DecodedRecord{
+			Kind: "erc20_transfer",
+			Transfer: &model.DecodedTransfer{
+				ChainNetworkID: netID, BlockHeight: h, TxHash: tx, EventIndex: idx,
+				TokenAddress: "0xtok", FromAddress: "0xa", ToAddress: "0xb", Amount: big.NewInt(100),
+				TransferType: model.TransferTypeToken,
+			},
+		}
+	}
+	commit := []model.TaskCommit{{
+		TaskKey: "erc20_all", LastBlock: 11, LastHash: "0xh11",
+		Records: []model.DecodedRecord{mkRec(10, "0xt1", "0"), mkRec(11, "0xt2", "0"), mkRec(11, "0xt3", "1")},
+	}}
+
+	// 重复写入应保持幂等不产生重复行。
+	// Duplicate SaveIngestBatch calls must remain idempotent.
+	if err := st.SaveIngestBatch(ctx, netID, blocks, commit); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveIngestBatch(ctx, netID, blocks, commit); err != nil {
+		t.Fatal(err)
+	}
+
+	page1, err := st.ListDecodedTransfers(ctx, model.DecodedTransferFilter{ChainNetworkID: netID, Limit: 2})
+	if err != nil || len(page1) != 2 || page1[0].Transfer.TxHash != "0xt3" || page1[1].Transfer.TxHash != "0xt2" {
+		t.Fatalf("unexpected page1: %+v err=%v", page1, err)
+	}
+	page2, err := st.ListDecodedTransfers(ctx, model.DecodedTransferFilter{
+		ChainNetworkID: netID, Limit: 2, HasCursor: true,
+		CursorBlock: page1[1].Transfer.BlockHeight, CursorID: page1[1].ID,
+	})
+	if err != nil || len(page2) != 1 || page2[0].Transfer.TxHash != "0xt1" {
+		t.Fatalf("unexpected page2: %+v err=%v", page2, err)
+	}
+
+	// 回滚区块 11 后，仅保留区块 10 与其对应事件，游标退回 10。
+	// Rolling back block 11 leaves only block 10 and rewinds the cursor to 10.
+	if err := st.RollbackNetworkFrom(ctx, netID, 11); err != nil {
+		t.Fatal(err)
+	}
+	tipH, tipHash, ok, _ := st.GetNetworkCursor(ctx, netID)
+	if !ok || tipH != 10 || tipHash != "0xh10" {
+		t.Fatalf("unexpected cursor after rollback: ok=%v h=%d hash=%q", ok, tipH, tipHash)
+	}
+	after, err := st.ListDecodedTransfers(ctx, model.DecodedTransferFilter{ChainNetworkID: netID, Limit: 10})
+	if err != nil || len(after) != 1 || after[0].Transfer.TxHash != "0xt1" {
+		t.Fatalf("unexpected rows after rollback: %+v err=%v", after, err)
+	}
+}
