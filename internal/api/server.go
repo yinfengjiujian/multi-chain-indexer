@@ -131,6 +131,8 @@ func (s *Server) handleTransfers(w http.ResponseWriter, r *http.Request) {
 		Limit:          parseIntDefault(q.Get("limit"), 50),
 	}
 
+	// 解析可选 Keyset 分页游标（cursor_block + cursor_id）；相比 OFFSET 深翻页性能稳定且不漏/不重。
+	// Parse optional keyset cursor (cursor_block + cursor_id) for stable O(log N) pagination.
 	rawBlock := strings.TrimSpace(q.Get("cursor_block"))
 	rawID := strings.TrimSpace(q.Get("cursor_id"))
 	if rawBlock != "" || rawID != "" {
@@ -145,12 +147,18 @@ func (s *Server) handleTransfers(w http.ResponseWriter, r *http.Request) {
 		filter.CursorID = cid
 	}
 
+	// 调用只读 QueryStore 接口查询数据（API 层不直接碰 PostgreSQL 或 RPC 拉块）。
+	// Query via the read-only QueryStore interface to keep API decoupled from DB specifics.
 	rows, err := s.store.ListDecodedTransfers(r.Context(), filter)
 	if err != nil {
+		// 对外隐藏内部错误细节，避免泄露 SQL 或表结构。
+		// Hide internal error details from HTTP clients.
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
 
+	// 转换为对外 DTO，并将 *big.Int 金额转成十进制字符串防止前端 JS Number 丢失精度。
+	// Map rows to DTOs, formatting *big.Int amounts as decimal strings to avoid JS precision loss.
 	items := make([]transferDTO, 0, len(rows))
 	for _, row := range rows {
 		amountRaw := "0"

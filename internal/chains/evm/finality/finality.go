@@ -41,11 +41,15 @@ func (p *EVMFinalityPolicy) ChainType() model.ChainType { return model.ChainType
 // SafeHead 计算可安全索引的最高区块高度；优先使用原生 finalized 标签（当开启且适配器支持时）。
 // SafeHead returns the highest safe block height, preferring the native finalized tag when enabled and supported.
 func (p *EVMFinalityPolicy) SafeHead(ctx context.Context, adapter ports.ChainAdapter) (uint64, error) {
+	// 若配置开启 use_finalized_head 且当前链适配器支持 FinalizedHeightProvider，则直接追原生 finalized。
+	// When use_finalized_head is enabled and supported by the adapter, follow the native finalized height.
 	if p.opts.UseFinalizedHead {
 		if fp, ok := adapter.(ports.FinalizedHeightProvider); ok {
 			return fp.FinalizedHeight(ctx)
 		}
 	}
+	// 否则回退到“最新块高度 - 确认数缓冲”，避免无符号整数下溢。
+	// Otherwise fall back to latest - confirmations, guarding against uint64 underflow.
 	latest, err := adapter.LatestHeight(ctx)
 	if err != nil {
 		return 0, err

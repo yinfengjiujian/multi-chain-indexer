@@ -1,16 +1,32 @@
-# 公共默认配置（不含密钥与具体环境地址）
-# Shared default configuration (no secrets or environment-specific endpoints).
+# 公共默认配置（不含密钥与具体环境地址，会被 test.yaml / production.yaml 按字段覆盖）
+# Shared default configuration (no secrets or endpoints; overridden field-by-field by test.yaml / production.yaml).
 
 database:
+  # 连接池允许打开的最大数据库连接数
+  # Maximum number of open PostgreSQL connections in the pool.
   max_open_conns: 20
+  # 连接池保留的最大空闲连接数（不得大于 max_open_conns）
+  # Maximum number of idle PostgreSQL connections (must not exceed max_open_conns).
   max_idle_conns: 5
+  # 单个连接可复用的最长时间（超过后自动重建）
+  # Maximum lifetime a database connection may be reused before cycling.
   conn_max_lifetime: 30m
 
 server:
+  # HTTP API 默认监听地址（本地避开 8080 端口冲突）
+  # Default HTTP API listen address (kept off 8080 locally to avoid conflicts).
   addr: ":18080"
+  # 读取完整 HTTP 请求的最大超时时间
+  # Maximum duration for reading the entire HTTP request.
   read_timeout: 10s
+  # 写入完整 HTTP 响应的最大超时时间
+  # Maximum duration before timing out writes of the HTTP response.
   write_timeout: 15s
 
 logging:
+  # 日志输出级别（可选：debug / info / warn / error）
+  # Log verbosity level (allowed: debug / info / warn / error).
   level: info
+  # 日志输出格式（可选：text / json）
+  # Log output format (allowed: text / json).
   format: text

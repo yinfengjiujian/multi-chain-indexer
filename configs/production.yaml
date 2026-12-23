@@ -1,35 +1,85 @@
 # 生产环境配置模板（主网）；敏感参数仅允许使用 ${ENV_VAR} 占位符
 # Production environment configuration template (mainnet); secrets must use ${ENV_VAR} placeholders only.
 
+# 运行环境标识（生产必须为 production，启动强校验 database.dsn 非空）
+# Runtime environment identifier (must be production; enforces non-empty database.dsn).
 environment: production
 
 database:
+  # 生产库 PostgreSQL 连接串占位符（严禁硬编码密码）
+  # Production PostgreSQL DSN placeholder (never hardcode credentials).
   dsn: ${PROD_DATABASE_DSN}
+  # 生产连接池最大打开连接数
+  # Maximum open database connections in production.
   max_open_conns: 40
+  # 生产连接池最大空闲连接数
+  # Maximum idle database connections in production.
   max_idle_conns: 10
+  # 单个连接最长复用时间
+  # Maximum connection reuse lifetime.
   conn_max_lifetime: 30m
 
 server:
+  # 生产 HTTP API 监听端口
+  # Production HTTP API listen address.
   addr: ":8080"
+  # 读取 HTTP 请求超时时间
+  # HTTP request read timeout.
   read_timeout: 10s
+  # 写入 HTTP 响应超时时间
+  # HTTP response write timeout.
   write_timeout: 15s
 
 logging:
+  # 日志级别（debug / info / warn / error）
+  # Log level (debug / info / warn / error).
   level: info
+  # 生产环境使用 JSON 结构化日志，便于 ELK / Loki 采集
+  # Structured JSON log format recommended for production log aggregation.
   format: json
 
+# 生产链网络列表（主网默认关闭，完成验收后手动启用）
+# Production chain networks (mainnet disabled by default until verified).
 chains:
+  # 以太坊主网网络标识
+  # Ethereum mainnet network key.
   - key: ethereum-mainnet
+    # EVM 适配器家族
+    # EVM adapter family.
     adapter: evm
+    # 是否启用本条链
+    # Whether this chain network is enabled.
     enabled: false
+    # 以太坊主网 RPC 占位符
+    # Ethereum mainnet RPC endpoint placeholder.
     rpc_url: ${ETH_MAINNET_RPC_URL}
+    # 主网期望 chain_id（防误连测试网写脏数据）
+    # Expected mainnet chain ID to prevent misconfigured RPC connections.
     expected_chain_id: "1"
+    # 安全头确认数缓冲（主网提高到 12）
+    # Confirmation lag behind head (raised to 12 on mainnet).
     confirmations: 12
+    # 主网优先追以太坊原生 finalized 标签，避免深分叉
+    # Prefer native Ethereum finalized tag on mainnet to avoid deep reorgs.
     use_finalized_head: true
+    # 允许自动回滚的最大分叉深度（超限触发 ErrReorgTooDeep）
+    # Maximum automatic fork rollback depth before triggering ErrReorgTooDeep.
     max_reorg_depth: 64
+    # 单轮最多同步区块数
+    # Maximum blocks synced per iteration.
     batch_size: 50
+    # 单次 JSON-RPC Batch 拉取区块头上限
+    # Maximum headers fetched per JSON-RPC batch call.
     header_batch_size: 25
+    # 追平后轮询间隔
+    # Polling interval when caught up.
     poll_interval: 5s
+    # 单次 RPC 请求超时时间
+    # Per-request RPC timeout.
     rpc_timeout: 15s
+    # 可重试 RPC 错误的最大退避重试次数
+    # Maximum backoff retry attempts for retryable RPC errors.
     rpc_max_retries: 3
+    # 挂载任务列表（上线前按实际业务配置）
+    # Attached indexing tasks (configure before enabling mainnet).
     tasks: []

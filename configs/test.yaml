@@ -1,63 +1,166 @@
 # 测试环境配置（Sepolia / Nile / Devnet）；敏感参数仅允许使用 ${ENV_VAR} 占位符
 # Test environment configuration (Sepolia / Nile / Devnet); secrets must use ${ENV_VAR} placeholders only.
 
+# 运行环境标识（必须为 test 或 production，且需与 APP_ENV 一致）
+# Runtime environment identifier (must be test or production, and match APP_ENV if set).
 environment: test
 
 database:
+  # 测试库 PostgreSQL 连接串占位符（留空时自动退回内存存储方便试跑）
+  # Test PostgreSQL DSN placeholder (empty falls back to the in-memory store for dry runs).
   dsn: ${TEST_DATABASE_DSN}
+  # 连接池最大打开连接数
+  # Maximum open database connections in the pool.
   max_open_conns: 20
+  # 连接池最大空闲连接数
+  # Maximum idle database connections in the pool.
   max_idle_conns: 5
+  # 单个连接最长复用时间
+  # Maximum connection reuse lifetime.
   conn_max_lifetime: 30m
 
 server:
+  # HTTP API 服务监听端口地址
+  # HTTP API listen address.
   addr: ":18080"
+  # 读取 HTTP 请求超时时间
+  # HTTP request read timeout.
   read_timeout: 10s
+  # 写入 HTTP 响应超时时间
+  # HTTP response write timeout.
   write_timeout: 15s
 
 logging:
+  # 日志级别（debug / info / warn / error）
+  # Log level (debug / info / warn / error).
   level: info
+  # 日志格式（text 可读性好，生产建议 json）
+  # Log format (text for local readability; json recommended for production).
   format: text
 
+# 需要挂载的链网络列表（每条链仅运行 1 个 Ingestor 一次采集并内存扇出）
+# Chain networks to mount (each enabled chain runs one Ingestor with in-memory task fan-out).
 chains:
+  # 全局唯一的链网络标识（同时写入 chain_network.network）
+  # Globally unique chain network key (persisted to chain_network.network).
   - key: ethereum-sepolia
+    # 链适配器家族类型（evm / tron / solana）
+    # Chain adapter family identifier (evm / tron / solana).
     adapter: evm
+    # 是否启用本条链的采集与校验
+    # Whether this chain network is enabled.
     enabled: true
+    # 节点 RPC 地址占位符（从环境变量注入，避免泄露 API Key）
+    # RPC endpoint placeholder injected from environment variables.
     rpc_url: ${SEPOLIA_RPC_URL}
+    # 期望的链 ID（启动时与节点返回值强校验，不符立即退出防混库）
+    # Expected chain ID verified against RPC at startup to prevent cross-network corruption.
     expected_chain_id: "11155111"
+    # 安全头确认数缓冲（等待多少个新块后再落库，减少浅分叉抖动）
+    # Confirmation lag behind chain head before indexing blocks (reduces shallow reorg churn).
     confirmations: 6
+    # 是否优先使用链原生 finalized 高度标签（true 时忽略 confirmations 改追 finalized）
+    # Whether to prefer the chain's native finalized tag over confirmation lag.
     use_finalized_head: false
+    # 允许自动回滚的最大分叉深度（超过后触发 ErrReorgTooDeep 熔断并拒绝删数据）
+    # Maximum fork rollback depth allowed automatically before failing with ErrReorgTooDeep.
     max_reorg_depth: 64
+    # 单轮最多同步的区块数量
+    # Maximum number of blocks processed per sync iteration.
     batch_size: 50
+    # 单次 JSON-RPC Batch 请求最多拉取的区块头数量
+    # Maximum number of block headers fetched per JSON-RPC batch call.
     header_batch_size: 25
+    # 追平安全头后的轮询等待间隔
+    # Polling interval after catching up to the safe head.
     poll_interval: 5s
+    # 单次 RPC 请求超时时间
+    # Per-request RPC timeout duration.
     rpc_timeout: 15s
+    # 可重试 RPC 错误（超时 / 429 / 5xx）的最大退避重试次数
+    # Maximum backoff retry attempts for retryable RPC errors (timeouts / 429 / 5xx).
     rpc_max_retries: 3
+    # 挂载在本链上的索引任务列表（共享同一份 RPC 拉取结果）
+    # Indexing tasks attached to this chain (share a single RPC fetch per batch).
     tasks:
+      # 任务唯一标识（对应 indexer_cursor.task_key）
+      # Unique task identifier (maps to indexer_cursor.task_key).
       - task_key: sepolia_erc20_all
+        # 绑定的解码器名称
+        # Bound decoder name.
         decoder: erc20_transfer
+        # 绑定的解码器版本号（确保升级或重放语义稳定）
+        # Bound decoder version for deterministic replay semantics.
         decoder_version: v1
+        # 过滤规则名称（full / contract / address / composite）
+        # Scope filter name (full / contract / address / composite).
         scope: full
+        # 过滤规则参数（full 无需参数）
+        # Scope filter parameters (empty for full scan).
         scope_params: {}
+        # 首次无游标时的起始高度（0 表示直接从最新安全头开始追）
+        # Initial start height when no cursor exists (0 starts from the latest safe head).
         start_block: 0
+        # 是否启用该任务
+        # Whether this task is enabled.
         enabled: true
+
+      # 示例任务：仅监听指定合约地址的 ERC-20 转账
+      # Example task: watch ERC-20 transfers only for specific contract addresses.
       - task_key: sepolia_usdc_watch
+        # 解码器名称
+        # Decoder name.
         decoder: erc20_transfer
+        # 解码器版本
+        # Decoder version.
         decoder_version: v1
+        # 按合约白名单过滤
+        # Filter by contract allowlist.
         scope: contract
+        # 合约过滤参数容器
+        # Contract filter parameters container.
         scope_params:
+          # 待监听的 ERC-20 合约地址列表（小写或校验和 hex）
+          # List of ERC-20 contract addresses to watch (lowercase or checksum hex).
           contracts: []
+        # 起始区块高度（0 表示从安全头开始）
+        # Initial start block height (0 starts from safe head).
         start_block: 0
+        # 当前禁用，填入合约地址后再改 true
+        # Disabled by default; enable after populating contract addresses.
         enabled: false
 
+  # Phase 2 预留：波场 TRON Nile 测试网
+  # Phase 2 reserved: TRON Nile testnet.
   - key: tron-nile
+    # TRON 适配器家族
+    # TRON adapter family.
     adapter: tron
+    # 暂未启用
+    # Disabled until Phase 2 implementation.
     enabled: false
+    # TRON Nile RPC 占位符
+    # TRON Nile RPC endpoint placeholder.
     rpc_url: ${TRON_NILE_RPC_URL}
+    # 挂载任务列表（预留空）
+    # Attached task list (reserved empty).
     tasks: []
 
+  # Phase 3 预留：Solana Devnet 测试网
+  # Phase 3 reserved: Solana Devnet testnet.
   - key: solana-devnet
+    # Solana 适配器家族
+    # Solana adapter family.
     adapter: solana
+    # 暂未启用
+    # Disabled until Phase 3 implementation.
     enabled: false
+    # Solana Devnet RPC 占位符
+    # Solana Devnet RPC endpoint placeholder.
     rpc_url: ${SOLANA_DEVNET_RPC_URL}
+    # Solana 确认级别（confirmed / finalized）
+    # Solana commitment level (confirmed / finalized).
     commitment: confirmed
+    # 挂载任务列表（预留空）
+    # Attached task list (reserved empty).
     tasks: []

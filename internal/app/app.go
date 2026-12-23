@@ -92,11 +92,15 @@ func BuildTaskBindings(ch config.ChainConfig, regs *Registries) ([]runner.TaskBi
 	if regs == nil || regs.Scopes == nil || regs.Decoders == nil {
 		return nil, fmt.Errorf("%w: registries must be initialized", coreerrors.ErrFatalConfig)
 	}
+	// 遍历配置中的任务列表，仅装配 enabled: true 的任务。
+	// Iterate over configured tasks and assemble only those with enabled: true.
 	var bindings []runner.TaskBinding
 	for _, task := range ch.Tasks {
 		if !task.Enabled {
 			continue
 		}
+		// 将 YAML 里的 map[string]any 参数序列化为 json.RawMessage，交给 ScopeRegistry 工厂按类型解析。
+		// Marshal scope_params to json.RawMessage so ScopeRegistry factories can unmarshal typed structs.
 		var rawParams json.RawMessage
 		if len(task.ScopeParams) > 0 {
 			encoded, err := json.Marshal(task.ScopeParams)
@@ -105,10 +109,14 @@ func BuildTaskBindings(ch config.ChainConfig, regs *Registries) ([]runner.TaskBi
 			}
 			rawParams = encoded
 		}
+		// 通过注册表构建任务过滤 Scope（full / contract / address / composite）。
+		// Instantiate the task Scope from ScopeRegistry.
 		sc, err := regs.Scopes.Build(task.Scope, rawParams)
 		if err != nil {
 			return nil, fmt.Errorf("%w: build scope for task %q: %v", coreerrors.ErrFatalConfig, task.TaskKey, err)
 		}
+		// 通过注册表查找并绑定固定版本的 Decoder（确保历史重放语义不变）。
+		// Resolve the pinned-version Decoder from DecoderRegistry for deterministic replay.
 		dec, err := regs.Decoders.Get(ch.Adapter, task.Decoder, task.DecoderVersion)
 		if err != nil {
 			return nil, fmt.Errorf("%w: resolve decoder for task %q: %v", coreerrors.ErrFatalConfig, task.TaskKey, err)

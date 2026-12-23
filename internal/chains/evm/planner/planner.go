@@ -81,17 +81,23 @@ func (p *EVMPlanner) Merge(plans []model.QueryPlan) (model.QueryPlan, error) {
 		ToHeight:   plans[0].ToHeight,
 	}
 
+	// 用零字节 struct{} 集合收集所有任务需要的合约地址与 Topic 并集。
+	// Collect deduplicated unions of contract addresses and topics using zero-byte sets.
 	contractSet := make(map[string]struct{})
 	topicSet := make(map[string]struct{})
 	hasUnrestrictedTopics := false
 
 	for _, pl := range plans {
+		// 高度区间取覆盖所有任务的最宽范围 [min(from), max(to)]。
+		// Expand the merged height window to [min(from), max(to)].
 		if pl.FromHeight < merged.FromHeight {
 			merged.FromHeight = pl.FromHeight
 		}
 		if pl.ToHeight > merged.ToHeight {
 			merged.ToHeight = pl.ToHeight
 		}
+		// 只要有任一任务需要全扫，整个合并计划就标记 FullScan=true。
+		// If any task requests a full scan, mark the merged plan FullScan=true.
 		if pl.FullScan {
 			merged.FullScan = true
 		} else {
@@ -102,6 +108,8 @@ func (p *EVMPlanner) Merge(plans []model.QueryPlan) (model.QueryPlan, error) {
 			}
 		}
 
+		// 若任一任务未限定 Topic，合并结果也不能限定 Topic，否则会漏掉事件。
+		// If any task leaves topics unrestricted, omit topic filtering on the union plan.
 		if len(pl.TopicsOrTypes) == 0 {
 			hasUnrestrictedTopics = true
 		} else {

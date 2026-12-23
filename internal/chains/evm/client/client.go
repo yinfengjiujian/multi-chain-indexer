@@ -156,6 +156,8 @@ func (c *EVMClient) BatchHeaders(ctx context.Context, fromHeight, toHeight uint6
 	if fromHeight > toHeight {
 		return nil, fmt.Errorf("invalid header range: %d > %d", fromHeight, toHeight)
 	}
+	// 构造 JSON-RPC Batch 请求数组，把 N 次 eth_getBlockByNumber 合并成 1 次 HTTP 往返。
+	// Build a JSON-RPC batch array combining N header calls into a single HTTP round-trip.
 	count := int(toHeight - fromHeight + 1)
 	headers := make([]*rpcBlockHeader, count)
 	elems := make([]rpc.BatchElem, count)
@@ -163,11 +165,15 @@ func (c *EVMClient) BatchHeaders(ctx context.Context, fromHeight, toHeight uint6
 		num := fromHeight + uint64(i)
 		elems[i] = rpc.BatchElem{
 			Method: "eth_getBlockByNumber",
+			// 第二个参数 false 表示只拉区块头摘要、不拉完整交易体，大幅节省带宽。
+			// Passing false fetches only the header summary instead of full transactions.
 			Args:   []any{hexutil.EncodeUint64(num), false},
 			Result: &headers[i],
 		}
 	}
 
+	// 携带单次超时与退避重试发出批量请求，并逐条校验子响应没有报错或返回空块。
+	// Send the batch call with timeout/retry and verify every element succeeded and is non-nil.
 	err := c.withTimeoutAndRetry(ctx, func(callCtx context.Context) error {
 		if err := c.rpcClient.BatchCallContext(callCtx, elems); err != nil {
 			return err
@@ -186,6 +192,8 @@ func (c *EVMClient) BatchHeaders(ctx context.Context, fromHeight, toHeight uint6
 		return nil, err
 	}
 
+	// 将链原生十六进制字段转换为平台统一 model.RawBlock，哈希统一小写。
+	// Convert hex RPC header fields into platform-unified model.RawBlock values with lowercase hashes.
 	blocks := make([]model.RawBlock, count)
 	for i, h := range headers {
 		ts, err := hexutil.DecodeUint64(h.Timestamp)

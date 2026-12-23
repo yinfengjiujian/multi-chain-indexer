@@ -56,6 +56,8 @@ func (d *ERC20TransferDecoder) Decode(_ context.Context, event *model.RawEvent) 
 	if event == nil || event.ChainType != model.ChainTypeEVM {
 		return nil, nil
 	}
+	// 从 raw event 的 Payload 取出 EVM 原生日志结构；若已被标记 Removed（分叉作废）则跳过。
+	// Extract native EVM log payload via type assertion; skip logs marked Removed.
 	payload, ok := event.Payload.(*mapper.LogPayload)
 	if !ok || payload == nil || payload.Removed {
 		return nil, nil
@@ -68,6 +70,8 @@ func (d *ERC20TransferDecoder) Decode(_ context.Context, event *model.RawEvent) 
 		return nil, nil
 	}
 
+	// topic[1] 是补零到 32 字节的 from 地址，topic[2] 是 to 地址；data 前 32 字节是无符号大整数金额。
+	// topic[1] is left-padded from, topic[2] is to; the first 32 bytes of data encode the uint256 amount.
 	from := strings.ToLower(common.BytesToAddress(common.FromHex(payload.Topics[1])).Hex())
 	to := strings.ToLower(common.BytesToAddress(common.FromHex(payload.Topics[2])).Hex())
 	amount := new(big.Int).SetBytes(payload.Data[:32])

@@ -139,10 +139,14 @@ func (s *EVMScanner) filterLogsBisect(
 	if err == nil {
 		return logs, nil
 	}
+	// 如果不是范围超限错误，或已经拆成单个区块仍然超限，则停止递归直接报错。
+	// Stop recursing on non-range errors or single-block overflow to avoid infinite recursion.
 	if !errors.Is(err, coreerrors.ErrRangeTooLarge) || fromHeight == toHeight {
 		return nil, fmt.Errorf("filter logs [%d,%d]: %w", fromHeight, toHeight, err)
 	}
 
+	// 将 [fromHeight, toHeight] 从中点二分拆成左右两半分别递归查询，最后合并结果。
+	// Bisect [fromHeight, toHeight] at mid, query both halves recursively, and concatenate results.
 	mid := fromHeight + (toHeight-fromHeight)/2
 	left, err := s.filterLogsBisect(ctx, fromHeight, mid, addrs, topics)
 	if err != nil {

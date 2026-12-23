@@ -113,17 +113,27 @@ func LoadYAML(basePath, envPath string) (AppConfig, error) {
 		return AppConfig{}, fmt.Errorf("%w: environment config path must not be empty", coreerrors.ErrFatalConfig)
 	}
 
+	// 1) 从安全的硬编码基础默认值起步，避免结构体零值造成误配。
+	// 1) Start from safe baseline defaults to avoid accidental zero-value misconfiguration.
 	cfg := defaultAppConfig()
+	// 2) 先加载公共默认文件（如 configs/config.yaml）。
+	// 2) Load the shared base defaults YAML file (e.g. configs/config.yaml).
 	if strings.TrimSpace(basePath) != "" {
 		if err := loadYAMLInto(basePath, &cfg); err != nil {
 			return AppConfig{}, err
 		}
 	}
+	// 3) 再加载环境文件（如 configs/test.yaml），仅覆盖其中声明过的字段。
+	// 3) Overlay the environment YAML file (e.g. configs/test.yaml), overriding declared fields.
 	if err := loadYAMLInto(envPath, &cfg); err != nil {
 		return AppConfig{}, err
 	}
 
+	// 4) 解析完 YAML 后再替换 ${ENV_VAR} 占位符，防止密码里的特殊字符破坏 YAML 语法。
+	// 4) Expand ${ENV_VAR} placeholders after YAML parsing so special chars in secrets cannot break syntax.
 	cfg.expandPlaceholders()
+	// 5) 执行 Fail-Fast 强校验，有任何非法配置或生产红线缺失直接返回 ErrFatalConfig。
+	// 5) Validate fail-fast rules, wrapping any failure with ErrFatalConfig.
 	if err := cfg.Validate(); err != nil {
 		return AppConfig{}, err
 	}

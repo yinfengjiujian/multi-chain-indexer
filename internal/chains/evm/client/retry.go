@@ -96,19 +96,29 @@ func DoWithRetry(ctx context.Context, cfg RetryConfig, fn func(context.Context) 
 	}
 
 	var lastErr error
+	// 最多执行 1 次初始调用 + cfg.MaxRetries 次退避重试。
+	// Run 1 initial attempt plus up to cfg.MaxRetries backoff retries.
 	for attempt := 0; attempt <= cfg.MaxRetries; attempt++ {
+		// 每次重试前先检查外部上下文是否已取消（如 Ctrl+C 或超时）。
+		// Stop immediately if the parent context has been canceled or timed out.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// 执行真实 RPC 回调并归类错误类型（Retryable / RangeTooLarge / 普通错误）。
+		// Invoke fn and classify the error (Retryable, RangeTooLarge, or fatal).
 		err := ClassifyRPCError(fn(ctx))
 		if err == nil {
 			return nil
 		}
 		lastErr = err
+		// 非可重试错误（如 ErrRangeTooLarge）或已达最大次数时立刻返回，绝不空等。
+		// Return immediately on non-retryable errors or when max retries are exhausted.
 		if !errors.Is(err, coreerrors.ErrRetryable) || attempt == cfg.MaxRetries {
 			return err
 		}
 
+		// 计算带抖动的退避等待时间；select 保证等待期间也能被 ctx.Done() 立即打断。
+		// Wait with jittered backoff using select so ctx cancellation interrupts the sleep immediately.
 		delay := backoffDelay(cfg.BaseDelay, cfg.MaxDelay, attempt)
 		timer := time.NewTimer(delay)
 		select {

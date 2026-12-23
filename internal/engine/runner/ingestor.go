@@ -94,18 +94,26 @@ func NewIngestor(
 // SyncOnce 执行单轮采集、连续性与 Reorg 校验、内存扇出解码以及原子落库，返回新提交区块数。
 // SyncOnce performs one ingest cycle with continuity/reorg checks, in-memory fan-out, and atomic commit.
 func (ing *Ingestor) SyncOnce(ctx context.Context) (uint64, error) {
+	// 1) 向链最终性策略询问“当前可以安全索引到哪一块”（如 latest - confirmations）。
+	// 1) Ask the finality policy for the highest safe block height (e.g. latest - confirmations).
 	safeHead, err := ing.finality.SafeHead(ctx, ing.adapter)
 	if err != nil {
 		return 0, fmt.Errorf("compute safe head: %w", err)
 	}
 
+	// 2) 从存储层读取该链网络上一次提交成功的游标高度与哈希；Go 函数可一次返回多个值。
+	// 2) Load the last committed tip height and hash; Go functions commonly return multiple values.
 	tipHeight, tipHash, hasCursor, err := ing.store.GetNetworkCursor(ctx, ing.opts.ChainNetworkID)
 	if err != nil {
 		return 0, fmt.Errorf("get network cursor: %w", err)
 	}
 
+	// 3) 计算本轮起始区块 height（fromHeight）：有游标先查 Reorg，无游标则按 StartBlock 或 safeHead 起步。
+	// 3) Determine fromHeight: check reorgs if a cursor exists, otherwise use StartBlock or safeHead.
 	var fromHeight uint64
 	if hasCursor {
+		// 先比对本地游标区块哈希与链上当前规范哈希；若分叉则在安全深度内自动回滚。
+		// Compare the stored tip hash against the chain; roll back automatically if within MaxReorgDepth.
 		if rolledBack, err := ing.checkAndRollbackReorg(ctx, tipHeight); err != nil {
 			return 0, err
 		} else if rolledBack {
@@ -117,21 +125,31 @@ func (ing *Ingestor) SyncOnce(ctx context.Context) (uint64, error) {
 			}
 		}
 		if hasCursor {
+			// 正常续扫：从上次提交高度 + 1 开始，避免重复拉取已落库区块。
+			// Normal resume: advance by 1 past the last committed height.
 			fromHeight = tipHeight + 1
 		} else {
+			// 如果回滚到了创世块之前导致游标被清空，则从 StartBlock 重新开始。
+			// If rollback cleared the cursor entirely, restart from StartBlock.
 			fromHeight = ing.opts.StartBlock
 		}
 	} else {
 		if ing.opts.StartBlock > 0 {
 			fromHeight = ing.opts.StartBlock
 		} else {
+			// StartBlock=0 表示不回填历史，直接从最新安全头开始追块。
+			// StartBlock=0 skips historical backfill and starts right at the safe head.
 			fromHeight = safeHead
 		}
 	}
 
+	// 已经追平安全头，本轮无需发任何 RPC 拉块，直接返回 (0, nil)。
+	// Already caught up to safeHead; return (0, nil) without issuing fetch RPCs.
 	if fromHeight > safeHead {
 		return 0, nil
 	}
+	// 计算本轮结束高度（闭区间 [fromHeight, toHeight]），不超过 BatchSize 和 safeHead。
+	// Compute inclusive toHeight bounded by BatchSize and safeHead.
 	toHeight := fromHeight + ing.opts.BatchSize - 1
 	if toHeight > safeHead {
 		toHeight = safeHead
@@ -147,17 +165,25 @@ func (ing *Ingestor) SyncOnce(ctx context.Context) (uint64, error) {
 		return 0, nil
 	}
 	if hasCursor {
+		// 检查本批第一块的 parentHash 是否接得上本地游标块 hash；接不上说明恰好在批次边界发生分叉。
+		// Verify the first fetched block links to the local cursor hash; otherwise a fork occurred at the boundary.
 		prev := &model.RawBlock{Height: tipHeight, Hash: tipHash}
 		if !ing.finality.VerifyContinuity(prev, &fetchedBlocks[0]) {
+			// 先经过深度安全阀检查（超过 max_reorg_depth 会拒绝删库）。
+			// Check the max-reorg-depth safety valve before deleting any local rows.
 			if err := ing.checkReorgDepth(tipHeight, tipHeight); err != nil {
 				return 0, err
 			}
+			// 回滚上一块并返回 0，下轮会自动重扫对齐。
+			// Roll back the tip block and return 0 so the next pass re-scans cleanly.
 			if err := ing.store.RollbackNetworkFrom(ctx, ing.opts.ChainNetworkID, tipHeight); err != nil {
 				return 0, fmt.Errorf("rollback tip %d: %w", tipHeight, err)
 			}
 			return 0, nil
 		}
 	}
+	// 逐块检查本批区块内部的 parentHash 是否首尾相接，防止拉取途中节点切换分叉。
+	// Verify parentHash continuity inside the fetched batch in case the node reorganized mid-fetch.
 	for i := 1; i < len(fetchedBlocks); i++ {
 		if !ing.finality.VerifyContinuity(&fetchedBlocks[i-1], &fetchedBlocks[i]) {
 			return 0, fmt.Errorf("chain moved mid-batch between %d and %d; retrying",
@@ -167,22 +193,32 @@ func (ing *Ingestor) SyncOnce(ctx context.Context) (uint64, error) {
 
 	// 步骤 2：合并所有任务的 QueryPlan，确保每个区间只发 1 次 EventScanner RPC。
 	// Step 2: Merge all task QueryPlans so EventScanner issues a single union RPC query per batch.
+	// make([]T, 0, cap) 预先分配容量，类似 Java 的 new ArrayList<>(tasks.size())。
+	// make([]T, 0, cap) pre-allocates capacity like Java's new ArrayList<>(tasks.size()).
 	plans := make([]model.QueryPlan, 0, len(ing.tasks))
 	for _, task := range ing.tasks {
+		// 先把每个任务的 Scope 翻译成单任务查询计划。
+		// Translate each task's Scope into an individual QueryPlan.
 		pl, err := ing.planner.BuildPlan(ctx, task.Scope, fromHeight, toHeight)
 		if err != nil {
 			return 0, fmt.Errorf("build plan for task %q: %w", task.TaskKey, err)
 		}
+		// 若计划未限定 Topic，则自动填入解码器声明的 SupportedTypes（如 ERC-20 Transfer Topic[0]）以省 RPC 流量。
+		// Populate TopicsOrTypes from the decoder's SupportedTypes when unset to reduce RPC payload size.
 		if len(pl.TopicsOrTypes) == 0 && task.Decoder != nil {
 			pl.TopicsOrTypes = task.Decoder.SupportedTypes()
 		}
 		plans = append(plans, pl)
 	}
+	// 把所有任务计划取并集合并成一个最小查询计划。
+	// Merge all task plans into a single union plan.
 	mergedPlan, err := ing.merger.Merge(plans)
 	if err != nil {
 		return 0, fmt.Errorf("merge query plans: %w", err)
 	}
 
+	// 向链上发唯一 1 次批量事件查询（遇超限会自动二分拆批）。
+	// Issue a single logical FetchEvents call (automatically bisected on ErrRangeTooLarge).
 	rawEvents, err := ing.events.FetchEvents(ctx, mergedPlan)
 	if err != nil {
 		return 0, fmt.Errorf("fetch events [%d,%d]: %w", fromHeight, toHeight, err)
@@ -195,7 +231,11 @@ func (ing *Ingestor) SyncOnce(ctx context.Context) (uint64, error) {
 	for _, task := range ing.tasks {
 		var records []model.DecodedRecord
 		for i := range rawEvents {
+			// 用索引取地址 &rawEvents[i]，避免大结构体拷贝。
+			// Take &rawEvents[i] by index to avoid copying the RawEvent struct.
 			ev := &rawEvents[i]
+			// 先执行任务级精确二次过滤（Scope.Match）。
+			// Run exact per-task filtering via Scope.Match.
 			matched, err := task.Scope.Match(ctx, ev)
 			if err != nil {
 				return 0, fmt.Errorf("task %q scope match: %w", task.TaskKey, err)
@@ -203,10 +243,14 @@ func (ing *Ingestor) SyncOnce(ctx context.Context) (uint64, error) {
 			if !matched {
 				continue
 			}
+			// 命中后再交给任务绑定的固定版本 Decoder 解码成统一领域记录。
+			// Pass matched events to the task's pinned-version Decoder.
 			decoded, err := task.Decoder.Decode(ctx, ev)
 			if err != nil {
 				return 0, fmt.Errorf("task %q decode event %s#%s: %w", task.TaskKey, ev.TxHash, ev.EventIndex, err)
 			}
+			// Go 的 append(a, b...) 类似 Java 的 list.addAll(decoded)。
+			// Go's variadic append(a, b...) works like Java's list.addAll(decoded).
 			records = append(records, decoded...)
 		}
 		commits = append(commits, model.TaskCommit{
@@ -237,18 +281,26 @@ func (ing *Ingestor) SyncOnce(ctx context.Context) (uint64, error) {
 // checkAndRollbackReorg 检测本地游标块是否被分叉替换；超深分叉直接返回 ErrReorgTooDeep 拒绝删库。
 // checkAndRollbackReorg detects canonical tip forks and refuses rollback with ErrReorgTooDeep if depth exceeds limit.
 func (ing *Ingestor) checkAndRollbackReorg(ctx context.Context, tipHeight uint64) (bool, error) {
+	// 读取本地数据库记录的游标最新块哈希。
+	// Read the locally persisted block summary at tipHeight.
 	local, err := ing.store.GetRawBlock(ctx, ing.opts.ChainNetworkID, tipHeight)
 	if err != nil || local == nil {
 		return false, err
 	}
+	// 向链节点查询同一高度当前的规范区块哈希。
+	// Fetch the canonical block at tipHeight from the RPC node.
 	remoteSlice, err := ing.blocks.FetchBlocks(ctx, tipHeight, tipHeight)
 	if err != nil {
 		return false, fmt.Errorf("verify tip block %d: %w", tipHeight, err)
 	}
+	// 哈希一致说明没有分叉重组，直接返回 false 正常续扫。
+	// If hashes match, no reorg occurred; return false to resume normally.
 	if len(remoteSlice) == 0 || remoteSlice[0].Hash == local.Hash {
 		return false, nil
 	}
 
+	// 从 tipHeight 逐块向历史回溯，寻找与规范链哈希重新对齐的共同祖先。
+	// Walk backward block by block to find the common ancestor matching the canonical chain.
 	forkBlock := tipHeight
 	for forkBlock > 0 {
 		prevHeight := forkBlock - 1
@@ -263,12 +315,16 @@ func (ing *Ingestor) checkAndRollbackReorg(ctx context.Context, tipHeight uint64
 		if err != nil {
 			return false, err
 		}
+		// 找到哈希一致的祖先块即停止回溯，从其下一块 forkBlock 开始回滚。
+		// Stop once hashes match; forkBlock is the first orphaned height to delete.
 		if len(prevRemote) == 0 || prevRemote[0].Hash == prevLocal.Hash {
 			break
 		}
 		forkBlock = prevHeight
 	}
 
+	// 执行回滚深度安全阀校验（超过 max_reorg_depth 会立刻停止并告警）。
+	// Enforce the reorg depth safety valve before modifying any stored data.
 	if err := ing.checkReorgDepth(tipHeight, forkBlock); err != nil {
 		return false, err
 	}
@@ -278,6 +334,8 @@ func (ing *Ingestor) checkAndRollbackReorg(ctx context.Context, tipHeight uint64
 		"fromHeight", forkBlock,
 		"oldTip", tipHeight,
 	)
+	// 单事务原子删除 forkBlock 及之后的所有区块/交易/转账并回退游标。
+	// Atomically delete forked suffix >= forkBlock and rewind cursors.
 	if err := ing.store.RollbackNetworkFrom(ctx, ing.opts.ChainNetworkID, forkBlock); err != nil {
 		return false, err
 	}
@@ -287,6 +345,8 @@ func (ing *Ingestor) checkAndRollbackReorg(ctx context.Context, tipHeight uint64
 // checkReorgDepth 若 FinalityPolicy 实现了 ReorgGuard，则校验回滚深度是否超限。
 // checkReorgDepth validates rollback depth when the configured FinalityPolicy implements ReorgGuard.
 func (ing *Ingestor) checkReorgDepth(localTip, forkBlock uint64) error {
+	// 类型断言，类比 Java 的 if (finality instanceof ReorgGuard guard)。
+	// Type assertion analogous to Java's if (finality instanceof ReorgGuard guard).
 	if guard, ok := ing.finality.(ReorgGuard); ok {
 		if err := guard.CheckReorgDepth(localTip, forkBlock); err != nil {
 			return fmt.Errorf("%w: %v", coreerrors.ErrReorgTooDeep, err)

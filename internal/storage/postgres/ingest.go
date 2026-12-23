@@ -136,12 +136,18 @@ func (p *IngestPostgresStore) GetRawBlock(ctx context.Context, chainNetworkID ui
 // SaveIngestBatch 在单个 PostgreSQL 事务内幂等写入区块、最小交易/代币记录、转账记录与任务游标。
 // SaveIngestBatch atomically and idempotently persists blocks, tx/token rows, decoded transfers, and task cursors.
 func (p *IngestPostgresStore) SaveIngestBatch(ctx context.Context, chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit) error {
+	// 开启数据库事务（类似 Java @Transactional）。
+	// Begin a database transaction (analogous to Spring @Transactional).
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
+	// defer 兜底回滚：中途任何一步报错返回都会自动 ROLLBACK；若 Commit 已成功则是空操作。
+	// Always roll back on early return; Rollback is a no-op after a successful Commit.
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// 1) 写入规范区块并缓存 “高度 -> block_id” 映射，供下方交易/转账关联外键。
+	// 1) Upsert canonical blocks and cache height -> block_id for foreign keys below.
 	blockIDByHeight := make(map[uint64]int64, len(blocks))
 	for _, b := range blocks {
 		var blockID int64
@@ -158,12 +164,16 @@ func (p *IngestPostgresStore) SaveIngestBatch(ctx context.Context, chainNetworkI
 		blockIDByHeight[b.Height] = blockID
 	}
 
+	// 2) 遍历所有任务提交包，幂等写入交易、代币、转账记录与各自独立游标。
+	// 2) Persist transactions, tokens, transfers, and independent cursors for each task commit.
 	for _, c := range commits {
 		for _, rec := range c.Records {
 			tr := rec.Transfer
 			if tr == nil {
 				continue
 			}
+			// 优先从本批内存映射取 block_id；若未命中则回表查询规范块 ID。
+			// Prefer the in-memory height -> block_id map; fall back to querying chain_block.
 			blockID, ok := blockIDByHeight[tr.BlockHeight]
 			if !ok {
 				if err := tx.QueryRow(ctx,
@@ -174,6 +184,8 @@ func (p *IngestPostgresStore) SaveIngestBatch(ctx context.Context, chainNetworkI
 				}
 			}
 
+			// 幂等写入/获取 chain_transaction.id（相同网络+区块+tx_hash 不重复建行）。
+			// Idempotently upsert chain_transaction and retrieve its ID.
 			var txID int64
 			if err := tx.QueryRow(ctx,
 				`INSERT INTO chain_transaction (chain_network_id, block_id, block_number, tx_hash, transaction_index, status)
@@ -185,6 +197,8 @@ func (p *IngestPostgresStore) SaveIngestBatch(ctx context.Context, chainNetworkI
 				return fmt.Errorf("upsert chain_transaction %s: %w", tr.TxHash, err)
 			}
 
+			// 幂等写入/获取 chain_token.id（相同网络+合约地址唯一）。
+			// Idempotently upsert chain_token and retrieve its ID.
 			var tokenID int64
 			if err := tx.QueryRow(ctx,
 				`INSERT INTO chain_token (chain_network_id, contract_address, token_type)
@@ -196,10 +210,14 @@ func (p *IngestPostgresStore) SaveIngestBatch(ctx context.Context, chainNetworkI
 				return fmt.Errorf("upsert chain_token %s: %w", tr.TokenAddress, err)
 			}
 
+			// 使用十进制整数字符串写入 PostgreSQL NUMERIC(78,0)，避免 uint256 精度丢失。
+			// Persist exact uint256 amount as a decimal string into PostgreSQL NUMERIC(78,0).
 			amountStr := "0"
 			if tr.Amount != nil {
 				amountStr = tr.Amount.String()
 			}
+			// 依赖联合唯一约束 + ON CONFLICT DO NOTHING 实现重复扫描天然幂等防重。
+			// Rely on the composite unique constraint and ON CONFLICT DO NOTHING for idempotency.
 			if _, err := tx.Exec(ctx,
 				`INSERT INTO chain_transfer
 				 (chain_network_id, block_id, block_number, transaction_id, tx_hash, token_id, task_key,
@@ -214,6 +232,8 @@ func (p *IngestPostgresStore) SaveIngestBatch(ctx context.Context, chainNetworkI
 			}
 		}
 
+		// 3) 仅在同一事务末尾推进该任务游标；若前面任何一步失败则整体回滚，游标绝不提前前进。
+		// 3) Advance the task cursor at the end of the same transaction so failures never skip blocks.
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO indexer_cursor (chain_network_id, task_key, last_scanned_height, last_block_hash, updated_at)
 			 VALUES ($1, $2, $3, $4, NOW())
@@ -227,6 +247,8 @@ func (p *IngestPostgresStore) SaveIngestBatch(ctx context.Context, chainNetworkI
 		}
 	}
 
+	// 4) 提交事务，使区块、交易、代币、转账和游标对外部查询同时生效。
+	// 4) Commit atomically so all rows and cursor updates become visible together.
 	return tx.Commit(ctx)
 }
 
