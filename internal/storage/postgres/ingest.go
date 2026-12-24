@@ -44,6 +44,10 @@ func NewIngestPostgresStore(ctx context.Context, dsn string) (*IngestPostgresSto
 		pool.Close()
 		return nil, fmt.Errorf("apply v2 core migration: %w", err)
 	}
+	if _, err := pool.Exec(ctx, migrations.PlatformV2SQL); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("apply v2 platform migration: %w", err)
+	}
 	return &IngestPostgresStore{pool: pool}, nil
 }
 
@@ -393,8 +397,9 @@ func (p *IngestPostgresStore) ListDecodedTransfers(ctx context.Context, filter m
 	}
 	args = append(args, limit)
 	query := fmt.Sprintf(
-		`SELECT ct.id, ct.task_key, ct.block_number, ct.tx_hash, tk.contract_address, ct.from_address, ct.to_address,
-		        ct.amount::text, ct.transfer_type, ct.event_index, ct.decoder_name, ct.decoder_version
+		`SELECT ct.id, ct.task_key, ct.block_number, ct.tx_hash, tk.contract_address, tk.symbol, tk.decimals,
+		        ct.from_address, ct.to_address, ct.amount::text, ct.transfer_type, ct.event_index,
+		        ct.decoder_name, ct.decoder_version
 		 FROM chain_transfer ct
 		 JOIN chain_token tk ON tk.id = ct.token_id
 		 WHERE %s
@@ -414,8 +419,8 @@ func (p *IngestPostgresStore) ListDecodedTransfers(ctx context.Context, filter m
 		var rowID, blockNum int64
 		var taskKey, amountRaw, transferType string
 		tr := model.DecodedTransfer{ChainNetworkID: filter.ChainNetworkID}
-		if err := rows.Scan(&rowID, &taskKey, &blockNum, &tr.TxHash, &tr.TokenAddress, &tr.FromAddress, &tr.ToAddress,
-			&amountRaw, &transferType, &tr.EventIndex, &tr.DecoderName, &tr.DecoderVersion); err != nil {
+		if err := rows.Scan(&rowID, &taskKey, &blockNum, &tr.TxHash, &tr.TokenAddress, &tr.TokenSymbol, &tr.TokenDecimals,
+			&tr.FromAddress, &tr.ToAddress, &amountRaw, &transferType, &tr.EventIndex, &tr.DecoderName, &tr.DecoderVersion); err != nil {
 			return nil, err
 		}
 		tr.BlockHeight = uint64(blockNum)
@@ -457,6 +462,63 @@ func (p *IngestPostgresStore) ListTaskOverviews(ctx context.Context, chainNetwor
 		item.LastScannedHeight = uint64(height)
 		item.ReorgEvents = uint64(reorgs)
 		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// UpdateTokenMeta 幂等更新 chain_token 表中的 symbol、name 与 decimals 元数据。
+// UpdateTokenMeta idempotently updates symbol, name, and decimals in chain_token.
+func (p *IngestPostgresStore) UpdateTokenMeta(ctx context.Context, chainNetworkID uint64, meta model.TokenMeta) error {
+	addr := strings.TrimSpace(meta.ContractAddress)
+	if addr == "" {
+		return fmt.Errorf("empty token contract address")
+	}
+	tokenType := meta.TokenType
+	if tokenType == "" {
+		tokenType = "ERC20"
+	}
+	_, err := p.pool.Exec(ctx,
+		`INSERT INTO chain_token (chain_network_id, contract_address, symbol, name, decimals, token_type, updated_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, NOW())
+		 ON CONFLICT (chain_network_id, contract_address) DO UPDATE
+		 SET symbol = EXCLUDED.symbol,
+		     name = EXCLUDED.name,
+		     decimals = EXCLUDED.decimals,
+		     updated_at = NOW()`,
+		int64(chainNetworkID), addr, meta.Symbol, meta.Name, meta.Decimals, tokenType,
+	)
+	return err
+}
+
+// ListPendingTokens 返回尚未补全 symbol 与 decimals 的 ERC-20 代币合约地址列表。
+// ListPendingTokens returns ERC-20 token addresses missing both symbol and decimals metadata.
+func (p *IngestPostgresStore) ListPendingTokens(ctx context.Context, chainNetworkID uint64, limit int) ([]string, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	rows, err := p.pool.Query(ctx,
+		`SELECT contract_address
+		 FROM chain_token
+		 WHERE chain_network_id = $1
+		   AND token_type = 'ERC20'
+		   AND symbol = ''
+		   AND decimals = 0
+		 ORDER BY id ASC
+		 LIMIT $2`,
+		int64(chainNetworkID), limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var addr string
+		if err := rows.Scan(&addr); err != nil {
+			return nil, err
+		}
+		out = append(out, addr)
 	}
 	return out, rows.Err()
 }

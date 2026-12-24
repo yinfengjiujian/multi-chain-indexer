@@ -185,4 +185,26 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 	if err := lock2.Release(ctx); err != nil {
 		t.Fatalf("second Release failed: %v", err)
 	}
+
+	// 7. 验证代币元数据更新与待补全列表查询，以及 002 平台扩展表均已自动创建。
+	// 7. Verify token metadata updates/queries and that 002 platform tables were applied.
+	pending, err := st.ListPendingTokens(ctx, netID, 10)
+	if err != nil || len(pending) != 1 || pending[0] != "0xtok1" {
+		t.Fatalf("unexpected pending tokens: %+v err=%v", pending, err)
+	}
+	if err := st.UpdateTokenMeta(ctx, netID, model.TokenMeta{
+		ContractAddress: "0xtok1", Symbol: "USDC", Name: "USD Coin", Decimals: 6, TokenType: "ERC20",
+	}); err != nil {
+		t.Fatalf("UpdateTokenMeta failed: %v", err)
+	}
+	enriched, err := st.ListDecodedTransfers(ctx, model.DecodedTransferFilter{ChainNetworkID: netID, Limit: 10})
+	if err != nil || len(enriched) != 1 || enriched[0].Transfer.TokenSymbol != "USDC" || enriched[0].Transfer.TokenDecimals != 6 {
+		t.Fatalf("expected enriched USDC metadata from Postgres, got %+v err=%v", enriched, err)
+	}
+	for _, tbl := range []string{"watched_address", "webhook_endpoint", "webhook_delivery", "failed_events"} {
+		var exists bool
+		if err := cleanupPool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, "public."+tbl).Scan(&exists); err != nil || !exists {
+			t.Fatalf("expected platform table %s to exist, exists=%v err=%v", tbl, exists, err)
+		}
+	}
 }

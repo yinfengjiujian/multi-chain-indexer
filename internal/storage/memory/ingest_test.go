@@ -86,4 +86,24 @@ func TestIngestMemoryStoreIdempotencyKeysetAndRollback(t *testing.T) {
 	if err != nil || len(after) != 1 || after[0].Transfer.TxHash != "0xt1" {
 		t.Fatalf("unexpected rows after rollback: %+v err=%v", after, err)
 	}
+
+	// 验证待补全代币查询与元数据更新回填到转账查询结果。
+	// Verify ListPendingTokens and UpdateTokenMeta enrich ListDecodedTransfers responses.
+	pending, err := st.ListPendingTokens(ctx, netID, 10)
+	if err != nil || len(pending) != 1 || pending[0] != "0xtok" {
+		t.Fatalf("unexpected pending tokens: %+v err=%v", pending, err)
+	}
+	if err := st.UpdateTokenMeta(ctx, netID, model.TokenMeta{
+		ContractAddress: "0xtok", Symbol: "USDC", Name: "USD Coin", Decimals: 6, TokenType: "ERC20",
+	}); err != nil {
+		t.Fatalf("UpdateTokenMeta failed: %v", err)
+	}
+	enriched, err := st.ListDecodedTransfers(ctx, model.DecodedTransferFilter{ChainNetworkID: netID, Limit: 10})
+	if err != nil || len(enriched) != 1 || enriched[0].Transfer.TokenSymbol != "USDC" || enriched[0].Transfer.TokenDecimals != 6 {
+		t.Fatalf("expected enriched USDC metadata, got %+v err=%v", enriched, err)
+	}
+	pendingAfter, err := st.ListPendingTokens(ctx, netID, 10)
+	if err != nil || len(pendingAfter) != 0 {
+		t.Fatalf("expected no pending tokens after update, got %+v err=%v", pendingAfter, err)
+	}
 }

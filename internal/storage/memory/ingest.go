@@ -55,6 +55,7 @@ type IngestMemoryStore struct {
 	blocks       map[ingestBlockKey]model.RawBlock
 	netCursors   map[uint64]networkCursor
 	taskCursors  map[string]networkCursor
+	tokens       map[string]model.TokenMeta
 	transfers    map[ingestTransferKey]model.StoredTransfer
 	transferRows []model.StoredTransfer
 }
@@ -77,6 +78,7 @@ func NewIngestMemoryStore() *IngestMemoryStore {
 		blocks:      make(map[ingestBlockKey]model.RawBlock),
 		netCursors:  make(map[uint64]networkCursor),
 		taskCursors: make(map[string]networkCursor),
+		tokens:      make(map[string]model.TokenMeta),
 		transfers:   make(map[ingestTransferKey]model.StoredTransfer),
 	}
 }
@@ -180,6 +182,16 @@ func (m *IngestMemoryStore) SaveIngestBatch(_ context.Context, chainNetworkID ui
 			m.nextRowID++
 			m.transfers[k] = row
 			m.transferRows = append(m.transferRows, row)
+
+			// 同步登记代币占位元信息，保持与 PostgreSQL chain_token 行为一致。
+			// Register token placeholder metadata to match PostgreSQL chain_token behavior.
+			tkKey := tokenMapKey(chainNetworkID, cp.TokenAddress)
+			if _, ok := m.tokens[tkKey]; !ok {
+				m.tokens[tkKey] = model.TokenMeta{
+					ContractAddress: cp.TokenAddress,
+					TokenType:       memoryTokenType(cp.TransferType),
+				}
+			}
 		}
 		tcKey := fmt.Sprintf("%d:%s", chainNetworkID, c.TaskKey)
 		tc := m.taskCursors[tcKey]
@@ -263,6 +275,10 @@ func (m *IngestMemoryStore) ListDecodedTransfers(_ context.Context, filter model
 				continue
 			}
 		}
+		if tk, ok := m.tokens[tokenMapKey(tr.ChainNetworkID, tr.TokenAddress)]; ok {
+			row.Transfer.TokenSymbol = tk.Symbol
+			row.Transfer.TokenDecimals = tk.Decimals
+		}
 		matched = append(matched, row)
 	}
 
@@ -307,6 +323,68 @@ func (m *IngestMemoryStore) ListTaskOverviews(_ context.Context, chainNetworkID 
 		return out[i].TaskKey < out[j].TaskKey
 	})
 	return out, nil
+}
+
+// UpdateTokenMeta 幂等更新内存代币元信息（与 IngestPostgresStore.UpdateTokenMeta 语义对齐）。
+// UpdateTokenMeta idempotently updates in-memory token metadata, matching PostgreSQL semantics.
+func (m *IngestMemoryStore) UpdateTokenMeta(_ context.Context, chainNetworkID uint64, meta model.TokenMeta) error {
+	addr := strings.TrimSpace(meta.ContractAddress)
+	if addr == "" {
+		return fmt.Errorf("empty token contract address")
+	}
+	if meta.TokenType == "" {
+		meta.TokenType = "ERC20"
+	}
+	meta.ContractAddress = addr
+	m.mu.Lock()
+	m.tokens[tokenMapKey(chainNetworkID, addr)] = meta
+	m.mu.Unlock()
+	return nil
+}
+
+// ListPendingTokens 返回尚未补全 symbol 与 decimals 的 ERC-20 代币合约地址列表。
+// ListPendingTokens returns ERC-20 token addresses missing both symbol and decimals in memory.
+func (m *IngestMemoryStore) ListPendingTokens(_ context.Context, chainNetworkID uint64, limit int) ([]string, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	prefix := fmt.Sprintf("%d:", chainNetworkID)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var out []string
+	for k, tk := range m.tokens {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		if tk.TokenType == "ERC20" && tk.Symbol == "" && tk.Decimals == 0 {
+			out = append(out, tk.ContractAddress)
+		}
+	}
+	sort.Strings(out)
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// tokenMapKey 构造内存代币元信息映射键。
+// tokenMapKey builds the composite map key for in-memory token metadata.
+func tokenMapKey(chainNetworkID uint64, addr string) string {
+	return fmt.Sprintf("%d:%s", chainNetworkID, strings.TrimSpace(addr))
+}
+
+// memoryTokenType 将统一转账类型映射为与 chain_token.token_type 一致的标签。
+// memoryTokenType maps model.TransferType to chain_token.token_type strings.
+func memoryTokenType(t model.TransferType) string {
+	switch t {
+	case model.TransferTypeNative:
+		return "NATIVE"
+	case model.TransferTypeNFT:
+		return "ERC721"
+	default:
+		return "ERC20"
+	}
 }
 
 // Close 为空操作。

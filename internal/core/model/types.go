@@ -135,6 +135,20 @@ type DecodedTransfer struct {
 	TransferType   TransferType
 	DecoderName    string
 	DecoderVersion string
+	// TokenSymbol 与 TokenDecimals 在查询阶段从 chain_token 关联填充（可选）。
+	// TokenSymbol and TokenDecimals are optionally enriched from chain_token on read queries.
+	TokenSymbol   string
+	TokenDecimals int
+}
+
+// TokenMeta 描述已解析的代币/原生币元信息，用于更新 chain_token 表与展示层格式化。
+// TokenMeta holds resolved token or native coin metadata persisted to chain_token.
+type TokenMeta struct {
+	ContractAddress string
+	Symbol          string
+	Name            string
+	Decimals        int
+	TokenType       string
 }
 
 // DecodedRecord 封装单条解码结果及其可选的链专属扩展数据。

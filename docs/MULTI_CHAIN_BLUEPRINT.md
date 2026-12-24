@@ -630,10 +630,10 @@ flowchart TD
 | **Stage 1：当前 EVM 单链稳固（原 Phase 1）** | ✅ 已完成（纯 V2 模块化重构，V1 代码已清除）；各子包单测覆盖 65%–100%，API 错误脱敏 | `go test -race` 全绿；接口不泄露内部错误 |
 | **Stage 2：链安全护栏与 RPC 抗压（原 Phase 2 + 3）** | ✅ 已完成：`chain_id` 防混库强校验、`MAX_REORG_DEPTH` 熔断、`use_finalized_head`、`BatchCallContext` 批量拉头、退避重试 + `FilterLogs` 二分拆批、Keyset 游标分页、JSON 日志 + `/metrics`、HTTP 请求日志中间件、真实 PG 集成测试与 CI Service | `go test -race` + PG 集成 + CI 全绿 |
 | **Stage 3：多链骨架重构（对应 M0 + M1）** | ✅ 已完成：`configs/{config,test,production}.yaml` 与 Fail-Fast 校验、`core/{model,ports,errors}` 零 SDK 依赖、静态 `Chain`/`Scope`/`Decoder` 注册表、嵌入式 `migrations/001_init_core.sql`（7 张核心表，纯中文表/字段注释） | 已通过 Docker + 真实 Sepolia 验收 |
-| **Stage 4：EVM 升级为多任务平台闭环（对应 M2 + M3 升级版）** | ✅ Sepolia 闭环完成：`Scheduler` 多链并发调度、`Ingestor` 单链一次采集内存扇出、4 个内置 `Scope`、`erc20_transfer@v1` + `erc721_transfer@v1` 双任务实测通过（37 块 / 9,795 ERC-20 + 51 ERC-721）、`indexer_task` 启动落表；⏳ 待补 `Native Transfer` 解码与主网验收 | 同一 Sepolia 网络双任务共用 1 次 RPC、游标独立 |
+| **Stage 4：EVM 升级为多任务平台闭环（对应 M2 + M3 升级版）** | ✅ Sepolia 闭环完成：`Scheduler` 多链并发调度、`Ingestor` 单链一次采集内存扇出、4 个内置 `Scope`、`erc20_transfer@v1` + `erc721_transfer@v1` 双任务实测通过（37 块 / 9,795 ERC-20 + 51 ERC-721）、`indexer_task` 启动落表、原生 ETH 按需采集（`BatchNativeTxEvents` + `EVMScanner`）、ERC-20 元数据解析器（`tokenmeta`）与查询/前端格式化展示；⏳ 待做主网验收 | 同一 Sepolia 网络双任务共用 1 次 RPC、游标独立 |
 | **Stage 5：TRON 适配（对应 M4）** | ⏳ 待开发：`internal/chains/tron/`（Nile 测试网 → Mainnet）；TRC-20 解析；Base58 大小写保留；扩展表 | Nile 数据准确入库、可重启恢复，公共 API 查询行为与 EVM 一致 |
 | **Stage 6：Solana 适配（对应 M5）** | ⏳ 待开发：`internal/chains/solana/`（Devnet → Mainnet）；Slot/Block/Tx/Meta 与 outer/inner instructions；SPL Token 解析；`confirmed`/`finalized` 策略 | 能解析已知测试交易，保留完整 Solana 原生结构，不伪装成 EVM Logs |
-| **Stage 7：平台化与业务能力（对应 M6）** | 🚧 部分完成：✅ `--mode=all|indexer|api`、✅ `AcquireAdvisoryLock`（待接入 `main.go` 启动）、✅ `erc721_transfer@v1`、✅ HMAC 登录鉴权 + 模块化 Vue 3 管理后台（`web/`）；⏳ 待补 `watched_address` 热加载 + `Webhook`、`Backfill`、Token 元信息、ERC-1155、死信表、限流 | 创建地址监听后命中转账能可靠推送 Webhook；老地址可独立回填 |
+| **Stage 7：平台化与业务能力（对应 M6）** | 🚧 部分完成：✅ `--mode=all|indexer|api`、✅ `AcquireAdvisoryLock`（已接入 `main.go`）、✅ `erc721_transfer@v1` + `native_transfer@v1` 按需扫描、✅ `migrations/002_platform_tables.sql`（`watched_address`、`webhook_endpoint`、`webhook_delivery`、`failed_events` 死信表）、✅ `AddressScope` 增量热加载器（`scope/reload.go`）、✅ `internal/webhook` HMAC-SHA256 指数退避投递器、✅ Token 元信息解析器与前端精确格式化、✅ HMAC 登录鉴权 + 模块化 Vue 3 管理后台（`web/`）；⏳ 待补 `Backfill`、ERC-1155、限流及管理端配置界面 | 创建地址监听后命中转账能可靠推送 Webhook；老地址可独立回填 |
 | **后续按需扩展（E1～E8）** | BSC/Polygon/Base 等更多 EVM 网络、ETH 原生转账完善、DEX（Uniswap）Decoder、Bitcoin（UTXO 独立适配器）、自定义 ABI 事件规则、支付风控等 | 每项独立评审、迁移、单测、测试网验证后再上线 |
 
 ### Stage 1～4 细化进度勾选表
@@ -652,6 +652,7 @@ flowchart TD
 - [x] **Step 11b**：GitHub Actions 增加 PostgreSQL Service 与前端 `npm run build` 检查（`.github/workflows/ci.yml`）
 - [x] **Step 12**：完成 V2 多链骨架、YAML 双维度配置、`Scope`/`QueryPlanner`/`Decoder` 接口与 Registry、7 表嵌入式 SQL（纯中文注释）、多链 `Scheduler`、`indexer_task` 同步、`erc721_transfer@v1` 双任务实测、HMAC 登录鉴权与模块化 Vue 3 管理后台（`web/`）
 - [x] **Step 13**：将 `AcquireAdvisoryLock` 接入 `main.go` 启动流程，补齐 `native_transfer@v1` 解码器（已注册），并新增 `/api/v1/chains` 与 `?network=` 多链切换
+- [x] **Step 13b**：补齐 EVM 闭环能力：原生 ETH 按需扫描（`BatchNativeTxEvents` + `EVMScanner`）、ERC-20 元信息解析与 API/Vue `BigInt` 可读展示（`evm/tokenmeta`）、平台扩展表（`002_platform_tables.sql`：`watched_address` / `webhook_endpoint` / `webhook_delivery` / `failed_events`）、`AddressScope` 增量热加载器与 `internal/webhook` HMAC-SHA256 重试投递器
 - [ ] **Step 14**：进入 Stage 5（TRON Nile 测试网适配）
 
 ---

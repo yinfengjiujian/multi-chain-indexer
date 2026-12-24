@@ -8,6 +8,7 @@ import (
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/decoder"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/mapper"
 	coreerrors "github.com/yinfengjiujian/multi-chain-indexer/internal/core/errors"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
@@ -84,5 +85,102 @@ func TestEVMScannerBatchHeadersAndBisect(t *testing.T) {
 	overflow := NewEVMScanner(&fakeReader{alwaysLarge: true}, Options{ChainNetworkID: 9})
 	if _, err := overflow.FetchEvents(ctx, model.QueryPlan{FromHeight: 5, ToHeight: 5, FullScan: true}); !errors.Is(err, coreerrors.ErrRangeTooLarge) {
 		t.Fatalf("expected ErrRangeTooLarge on single block overflow, got %v", err)
+	}
+}
+
+// fakeNativeReader 在 fakeReader 基础上实现可选 nativeTxReader 接口，记录原生与日志调用次数。
+// fakeNativeReader extends fakeReader with nativeTxReader to track native vs. log RPC invocations.
+type fakeNativeReader struct {
+	fakeReader
+	nativeCalls [][2]uint64
+	logCalls    int
+}
+
+// FilterLogs 统计 FilterLogs 被调用次数后委托给嵌入的 fakeReader。
+// FilterLogs counts log queries and delegates to the embedded fakeReader.
+func (f *fakeNativeReader) FilterLogs(ctx context.Context, q ethereum.FilterQuery) ([]types.Log, error) {
+	f.logCalls++
+	return f.fakeReader.FilterLogs(ctx, q)
+}
+
+// BatchNativeTxEvents 记录原生区块查询分片并返回一个模拟原生转账事件。
+// BatchNativeTxEvents records native chunk bounds and emits one synthetic native event per chunk.
+func (f *fakeNativeReader) BatchNativeTxEvents(_ context.Context, fromHeight, toHeight uint64) ([]model.RawEvent, error) {
+	f.nativeCalls = append(f.nativeCalls, [2]uint64{fromHeight, toHeight})
+	return []model.RawEvent{{
+		ChainNetworkID: 9,
+		ChainType:      model.ChainTypeEVM,
+		BlockHeight:    fromHeight,
+		TxHash:         "0xnative",
+		EventIndex:     "tx",
+		TopicOrType:    decoder.TopicNativeTransfer,
+	}}, nil
+}
+
+// TestEVMScannerNativeOnDemand 验证原生 ETH 采集仅在计划包含 TopicNativeTransfer 时按需触发。
+// TestEVMScannerNativeOnDemand verifies native block fetching runs only when TopicNativeTransfer is requested.
+func TestEVMScannerNativeOnDemand(t *testing.T) {
+	ctx := context.Background()
+
+	// 1) 仅原生计划：应跳过 FilterLogs，只调用 BatchNativeTxEvents。
+	// 1) Native-only plan must skip FilterLogs and only invoke BatchNativeTxEvents.
+	nr := &fakeNativeReader{}
+	sc := NewEVMScanner(nr, Options{ChainNetworkID: 9, HeaderBatchSize: 3})
+	events, err := sc.FetchEvents(ctx, model.QueryPlan{
+		FromHeight:    10,
+		ToHeight:      14,
+		FullScan:      true,
+		TopicsOrTypes: []string{decoder.TopicNativeTransfer},
+	})
+	if err != nil {
+		t.Fatalf("native-only FetchEvents failed: %v", err)
+	}
+	if nr.logCalls != 0 || len(nr.nativeCalls) != 2 || len(events) != 2 {
+		t.Fatalf("unexpected native-only calls: logCalls=%d nativeCalls=%+v events=%d", nr.logCalls, nr.nativeCalls, len(events))
+	}
+
+	// 2) 原生 + ERC-20 混合计划：应同时调用 BatchNativeTxEvents 与 FilterLogs。
+	// 2) Mixed native + ERC-20 plan must invoke both native and log scanners.
+	nrMixed := &fakeNativeReader{}
+	scMixed := NewEVMScanner(nrMixed, Options{ChainNetworkID: 9, HeaderBatchSize: 10})
+	eventsMixed, err := scMixed.FetchEvents(ctx, model.QueryPlan{
+		FromHeight:    10,
+		ToHeight:      11,
+		FullScan:      true,
+		TopicsOrTypes: []string{decoder.TopicNativeTransfer, mapper.TransferEventTopic.Hex()},
+	})
+	if err != nil {
+		t.Fatalf("mixed FetchEvents failed: %v", err)
+	}
+	if nrMixed.logCalls != 1 || len(nrMixed.nativeCalls) != 1 || len(eventsMixed) != 3 {
+		t.Fatalf("unexpected mixed calls: logCalls=%d nativeCalls=%+v events=%d", nrMixed.logCalls, nrMixed.nativeCalls, len(eventsMixed))
+	}
+
+	// 3) 仅日志计划：绝不触发 BatchNativeTxEvents。
+	// 3) Log-only plan must never invoke BatchNativeTxEvents.
+	nrLogOnly := &fakeNativeReader{}
+	scLogOnly := NewEVMScanner(nrLogOnly, Options{ChainNetworkID: 9, HeaderBatchSize: 10})
+	if _, err := scLogOnly.FetchEvents(ctx, model.QueryPlan{
+		FromHeight:    10,
+		ToHeight:      11,
+		FullScan:      true,
+		TopicsOrTypes: []string{mapper.TransferEventTopic.Hex()},
+	}); err != nil {
+		t.Fatalf("log-only FetchEvents failed: %v", err)
+	}
+	if len(nrLogOnly.nativeCalls) != 0 || nrLogOnly.logCalls != 1 {
+		t.Fatalf("expected zero native calls for log-only plan: nativeCalls=%+v logCalls=%d", nrLogOnly.nativeCalls, nrLogOnly.logCalls)
+	}
+
+	// 4) 底层 reader 不支持 nativeTxReader 时必须显式报错。
+	// 4) Return an explicit error when the reader does not implement nativeTxReader.
+	unsupported := NewEVMScanner(&fakeReader{}, Options{ChainNetworkID: 9})
+	if _, err := unsupported.FetchEvents(ctx, model.QueryPlan{
+		FromHeight:    10,
+		ToHeight:      10,
+		FullScan:      true,
+		TopicsOrTypes: []string{decoder.TopicNativeTransfer},
+	}); err == nil {
+		t.Fatalf("expected error for unsupported native reader")
 	}
 }

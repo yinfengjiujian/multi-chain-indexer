@@ -7,3 +7,9 @@ import _ "embed"
 //
 //go:embed 001_init_core.sql
 var CoreV2SQL string
+
+// PlatformV2SQL 保存平台扩展表（监听地址、Webhook 与 DLQ 死信队列）幂等建表 SQL。
+// PlatformV2SQL holds the idempotent platform extension schema SQL (watched addresses, webhooks, DLQ).
+//
+//go:embed 002_platform_tables.sql
+var PlatformV2SQL string

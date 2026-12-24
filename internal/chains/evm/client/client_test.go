@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/decoder"
 	coreerrors "github.com/yinfengjiujian/multi-chain-indexer/internal/core/errors"
 )
 
@@ -144,5 +145,81 @@ func TestEVMClientWithMockRPC(t *testing.T) {
 	}
 	if blocks[0].Height != 10 || blocks[0].Hash != "0xh_0xa" || blocks[2].Height != 12 || blocks[2].ChainNetworkID != 7 {
 		t.Fatalf("unexpected blocks: %+v", blocks)
+	}
+}
+
+// TestBatchNativeTxEvents 验证原生 ETH 批量扫描会跳过合约部署、零金额调用与 revert 失败交易。
+// TestBatchNativeTxEvents verifies BatchNativeTxEvents skips contract creations, zero-value calls, and reverted txs.
+func TestBatchNativeTxEvents(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var reqs []struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+			Params []any  `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&reqs); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		resp := make([]map[string]any, 0, len(reqs))
+		for _, req := range reqs {
+			switch req.Method {
+			case "eth_getBlockByNumber":
+				// 仅在显式请求完整交易（params[1]==true）时返回交易数组。
+				// Return full transaction objects only when params[1]==true.
+				txs := []map[string]any{
+					{"hash": "0xOK", "from": "0xAAA", "to": "0xBBB", "value": "0xde0b6b3a7640000", "transactionIndex": "0x0"},
+					{"hash": "0xREV", "from": "0xAAA", "to": "0xCCC", "value": "0x1", "transactionIndex": "0x1"},
+					{"hash": "0xZERO", "from": "0xAAA", "to": "0xDDD", "value": "0x0", "transactionIndex": "0x2"},
+					{"hash": "0xCREATE", "from": "0xAAA", "to": nil, "value": "0x5", "transactionIndex": "0x3"},
+				}
+				resp = append(resp, map[string]any{
+					"jsonrpc": "2.0", "id": req.ID,
+					"result": map[string]any{"number": req.Params[0], "hash": "0xBLK100", "transactions": txs},
+				})
+			case "eth_getTransactionReceipt":
+				txHash := req.Params[0].(string)
+				status := "0x0"
+				if txHash == "0xok" {
+					status = "0x1"
+				}
+				resp = append(resp, map[string]any{
+					"jsonrpc": "2.0", "id": req.ID,
+					"result": map[string]any{"status": status},
+				})
+			default:
+				resp = append(resp, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "unexpected method"}})
+			}
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	c, err := Dial(context.Background(), srv.URL, Options{
+		Network:        "ethereum-sepolia",
+		ChainNetworkID: 7,
+		RPCTimeout:     2 * time.Second,
+		Retry:          RetryConfig{MaxRetries: 0, BaseDelay: time.Millisecond, MaxDelay: 5 * time.Millisecond},
+	})
+	if err != nil {
+		t.Fatalf("Dial failed: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	events, err := c.BatchNativeTxEvents(context.Background(), 100, 100)
+	if err != nil {
+		t.Fatalf("BatchNativeTxEvents failed: %v", err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("expected exactly 1 successful native transfer, got %d: %+v", len(events), events)
+	}
+	ev := events[0]
+	if ev.TopicOrType != decoder.TopicNativeTransfer || ev.TxHash != "0xok" || ev.EventIndex != "tx" || ev.BlockHash != "0xblk100" {
+		t.Fatalf("unexpected raw event envelope: %+v", ev)
+	}
+	pay, ok := ev.Payload.(*decoder.NativeTransferPayload)
+	if !ok || !pay.Success || pay.From != "0xaaa" || pay.To != "0xbbb" || pay.Value.String() != "1000000000000000000" {
+		t.Fatalf("unexpected native payload: %+v", pay)
 	}
 }

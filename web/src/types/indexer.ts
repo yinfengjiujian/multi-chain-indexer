@@ -47,6 +47,8 @@ export interface TransferItem {
   txHash: string
   eventIndex: string
   tokenAddress: string
+  tokenSymbol?: string
+  tokenDecimals?: number
   fromAddress: string
   toAddress: string
   amountRaw: string

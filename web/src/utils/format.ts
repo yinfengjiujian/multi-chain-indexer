@@ -24,3 +24,27 @@ export function addressExplorerUrl(addr: string): string {
 export function blockExplorerUrl(height: number): string {
   return `${ETHERSCAN_SEPOLIA_BASE}/block/${height}`
 }
+
+// formatTokenAmount 使用 BigInt 精确按 decimals 格式化最小单位整数，避免 JS Number 丢失 uint256 精度。
+// formatTokenAmount formats raw integer amounts with BigInt decimal scaling to preserve uint256 precision.
+export function formatTokenAmount(amountRaw: string, decimals?: number, symbol?: string): string {
+  if (!amountRaw) return '0'
+  if (!decimals || decimals <= 0) {
+    return symbol ? `${amountRaw} ${symbol}` : amountRaw
+  }
+  try {
+    const val = BigInt(amountRaw)
+    const negative = val < 0n
+    const abs = negative ? -val : val
+    const base = 10n ** BigInt(decimals)
+    const integer = abs / base
+    const fractionRaw = (abs % base).toString().padStart(decimals, '0')
+    // 最多保留 6 位小数去尾零，完整精度仍可通过 tooltip / 详情抽屉查看 amountRaw。
+    // Trim trailing zeros and cap display to 6 fractional digits while amountRaw stays exact.
+    const fraction = fractionRaw.slice(0, 6).replace(/0+$/, '')
+    const formatted = `${negative ? '-' : ''}${integer.toString()}${fraction ? `.${fraction}` : ''}`
+    return symbol ? `${formatted} ${symbol}` : formatted
+  } catch {
+    return symbol ? `${amountRaw} ${symbol}` : amountRaw
+  }
+}

@@ -30,6 +30,8 @@ type transferDTO struct {
 	TxHash         string `json:"txHash"`
 	EventIndex     string `json:"eventIndex"`
 	TokenAddress   string `json:"tokenAddress"`
+	TokenSymbol    string `json:"tokenSymbol,omitempty"`
+	TokenDecimals  int    `json:"tokenDecimals,omitempty"`
 	FromAddress    string `json:"fromAddress"`
 	ToAddress      string `json:"toAddress"`
 	AmountRaw      string `json:"amountRaw"`
@@ -311,6 +313,8 @@ func (s *Server) handleTransfers(w http.ResponseWriter, r *http.Request) {
 			TxHash:         row.Transfer.TxHash,
 			EventIndex:     row.Transfer.EventIndex,
 			TokenAddress:   row.Transfer.TokenAddress,
+			TokenSymbol:    row.Transfer.TokenSymbol,
+			TokenDecimals:  row.Transfer.TokenDecimals,
 			FromAddress:    row.Transfer.FromAddress,
 			ToAddress:      row.Transfer.ToAddress,
 			AmountRaw:      amountRaw,

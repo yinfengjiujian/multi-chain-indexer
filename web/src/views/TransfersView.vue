@@ -9,7 +9,7 @@ import { useToast } from '@/composables/useToast'
 import { fetchTransfers } from '@/services/api'
 import { UnauthorizedError } from '@/services/http'
 import type { KeysetCursor, TransferItem } from '@/types/indexer'
-import { shortHash, txExplorerUrl } from '@/utils/format'
+import { formatTokenAmount, shortHash, txExplorerUrl } from '@/utils/format'
 
 const route = useRoute()
 const router = useRouter()
@@ -181,7 +181,7 @@ onMounted(() => {
             <td class="mono">{{ row.id }}</td>
             <td class="mono">{{ row.blockHeight }}</td>
             <td>
-              <StatusBadge :variant="row.transferType === 'NFT' ? 'nft' : 'token'">
+              <StatusBadge :variant="row.transferType === 'NFT' ? 'nft' : row.transferType === 'NATIVE' ? 'ok' : 'token'">
                 {{ row.transferType }}
               </StatusBadge>
             </td>
@@ -196,7 +196,7 @@ onMounted(() => {
             </td>
             <td class="mono" @click.stop>
               <span class="pivot-link" title="点击按该合约筛选" @click="pivotToken(row.tokenAddress)">
-                {{ shortHash(row.tokenAddress, 6, 4) }}
+                {{ row.tokenSymbol || shortHash(row.tokenAddress, 6, 4) }}
               </span>
             </td>
             <td class="mono" @click.stop>
@@ -210,7 +210,9 @@ onMounted(() => {
                 </span>
               </span>
             </td>
-            <td class="mono amount" :title="row.amountRaw">{{ row.amountRaw }}</td>
+            <td class="mono amount" :title="row.amountRaw">
+              {{ row.tokenDecimals ? formatTokenAmount(row.amountRaw, row.tokenDecimals, row.tokenSymbol) : row.amountRaw }}
+            </td>
             <td class="mono">{{ row.eventIndex }}</td>
             <td class="mono">{{ row.decoderName }}@{{ row.decoderVersion }}</td>
           </tr>

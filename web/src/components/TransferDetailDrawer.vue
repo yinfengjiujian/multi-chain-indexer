@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useToast } from '@/composables/useToast'
 import type { TransferItem } from '@/types/indexer'
-import { blockExplorerUrl, txExplorerUrl } from '@/utils/format'
+import { blockExplorerUrl, formatTokenAmount, txExplorerUrl } from '@/utils/format'
 import StatusBadge from './StatusBadge.vue'
 
 defineProps<{
@@ -28,7 +28,7 @@ const { copyWithToast } = useToast()
       <div class="drawer-row">
         <span class="drawer-label">类型 / 任务 / 解码器</span>
         <span class="drawer-val">
-          <StatusBadge :variant="row.transferType === 'NFT' ? 'nft' : 'token'">
+          <StatusBadge :variant="row.transferType === 'NFT' ? 'nft' : row.transferType === 'NATIVE' ? 'ok' : 'token'">
             {{ row.transferType }}
           </StatusBadge>
           <span class="mono" style="margin-left: 8px">{{ row.taskKey }}</span>
@@ -88,7 +88,10 @@ const { copyWithToast } = useToast()
 
       <div class="drawer-row" style="border-bottom: none">
         <span class="drawer-label">精确金额 / 数量 (amountRaw, uint256)</span>
-        <span class="drawer-val mono" style="font-size: 15px">{{ row.amountRaw }}</span>
+        <span v-if="row.tokenDecimals" class="drawer-val" style="font-size: 16px; font-weight: 600">
+          {{ formatTokenAmount(row.amountRaw, row.tokenDecimals, row.tokenSymbol) }}
+        </span>
+        <span class="drawer-val mono" style="font-size: 14px">{{ row.amountRaw }}</span>
         <button class="mini-btn" style="align-self: flex-start; margin-top: 4px" @click="copyWithToast(row.amountRaw, '金额')">
           复制金额
         </button>

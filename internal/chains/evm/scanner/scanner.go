@@ -9,6 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/decoder"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/mapper"
 	coreerrors "github.com/yinfengjiujian/multi-chain-indexer/internal/core/errors"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
@@ -27,6 +28,12 @@ var (
 type rpcReader interface {
 	BatchHeaders(ctx context.Context, fromHeight, toHeight uint64) ([]model.RawBlock, error)
 	FilterLogs(ctx context.Context, query ethereum.FilterQuery) ([]types.Log, error)
+}
+
+// nativeTxReader 是可选能力接口：仅当合并计划包含 TopicNativeTransfer 时才拉取完整区块交易。
+// nativeTxReader is an optional interface invoked only when the merged plan requests TopicNativeTransfer.
+type nativeTxReader interface {
+	BatchNativeTxEvents(ctx context.Context, fromHeight, toHeight uint64) ([]model.RawEvent, error)
 }
 
 // Options 配置 EVM 扫描器的网络 ID 与单次批量拉头上限。
@@ -97,10 +104,51 @@ func (s *EVMScanner) FetchEvents(ctx context.Context, plan model.QueryPlan) ([]m
 		}
 	}
 
+	var (
+		logTopics  []string
+		wantNative bool
+	)
+	for _, raw := range plan.TopicsOrTypes {
+		if raw == decoder.TopicNativeTransfer {
+			wantNative = true
+			continue
+		}
+		logTopics = append(logTopics, raw)
+	}
+
+	var events []model.RawEvent
+	// 若计划请求原生 ETH 转账且底层 reader 支持，则按 HeaderBatchSize 分片拉取完整交易。
+	// Fetch native ETH transfers in HeaderBatchSize chunks only when explicitly requested by the plan.
+	if wantNative {
+		nr, ok := s.reader.(nativeTxReader)
+		if !ok {
+			return nil, fmt.Errorf("native transfer scanning not supported by configured reader")
+		}
+		for start := plan.FromHeight; start <= plan.ToHeight; {
+			end := start + s.opts.HeaderBatchSize - 1
+			if end > plan.ToHeight {
+				end = plan.ToHeight
+			}
+			chunk, err := nr.BatchNativeTxEvents(ctx, start, end)
+			if err != nil {
+				return nil, fmt.Errorf("batch native txs [%d,%d]: %w", start, end, err)
+			}
+			events = append(events, chunk...)
+			start = end + 1
+		}
+	}
+
+	// 仅在计划需要日志事件（无 topic 限制，或存在非原生日志 topic）时才调用 FilterLogs。
+	// Call FilterLogs only when log events are actually needed by the merged plan.
+	wantLogs := len(plan.TopicsOrTypes) == 0 || len(logTopics) > 0
+	if !wantLogs {
+		return events, nil
+	}
+
 	var topics [][]common.Hash
-	if len(plan.TopicsOrTypes) > 0 {
-		topic0 := make([]common.Hash, 0, len(plan.TopicsOrTypes))
-		for _, raw := range plan.TopicsOrTypes {
+	if len(logTopics) > 0 {
+		topic0 := make([]common.Hash, 0, len(logTopics))
+		for _, raw := range logTopics {
 			topic0 = append(topic0, common.HexToHash(raw))
 		}
 		topics = [][]common.Hash{topic0}
@@ -111,7 +159,6 @@ func (s *EVMScanner) FetchEvents(ctx context.Context, plan model.QueryPlan) ([]m
 		return nil, err
 	}
 
-	events := make([]model.RawEvent, 0, len(logs))
 	for _, l := range logs {
 		events = append(events, mapper.LogToRawEvent(s.opts.ChainNetworkID, l))
 	}
