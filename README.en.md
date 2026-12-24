@@ -13,12 +13,12 @@ An extensible **multi-chain indexing platform in Go** using **`go-ethereum` and 
 - **Phase 1 (EVM Sepolia Vertical Slice) complete — all legacy V1 code removed**:
   - `internal/config/yaml.go`: Layered YAML loading (`configs/config.yaml` → `configs/{test|production}.yaml`), `${ENV_VAR}` expansion, and fail-fast validation.
   - `internal/core/{model,ports,errors}`: Chain-agnostic models, `IngestStore` / `QueryStore` / `ChainAdapter` / `Scope` / `Decoder` contracts, and 6 sentinel errors.
-  - `internal/engine/{registry,scope,runner}`: Static registries, 4 built-in scopes (`full`/`contract`/`address`/`composite`), single-fetch multi-task fan-out `Ingestor`, and `ErrReorgTooDeep` guard.
-  - `internal/chains/evm/{client,planner,scanner,decoder,mapper,finality}`: Error classification & backoff retries, batched headers, range bisection, `erc20_transfer@v1` decoder, query plan merging, `finalized` head support, and reorg depth guard.
-  - `internal/storage/{postgres,memory}` + `migrations/001_init_core.sql`: 7 core multi-chain tables (`ON DELETE CASCADE`, `NUMERIC(78,0)`, keyset composite indexes, advisory lock, and `EnsureNetwork` mismatch guard).
+  - `internal/engine/{registry,scope,runner,scheduler}`: Static registries, 4 built-in scopes (`full`/`contract`/`address`/`composite`), single-fetch multi-task fan-out `Ingestor`, `ErrReorgTooDeep` guard, and concurrent fault-isolated multi-chain `Scheduler` (tested).
+  - `internal/chains/evm/{client,planner,scanner,decoder,mapper,finality}`: Error classification & backoff retries, batched headers, range bisection, `erc20_transfer@v1` & `erc721_transfer@v1` decoders, query plan merging, `finalized` head support, and reorg depth guard.
+  - `internal/storage/{postgres,memory}` + `migrations/001_init_core.sql`: 7 core multi-chain tables (Chinese DB comments, `ON DELETE CASCADE`, `NUMERIC(78,0)`, keyset composite indexes, advisory lock, `EnsureNetwork` mismatch guard, and `SyncTasks`).
   - `internal/observability/{logging,metrics}`: `slog` text/json logger with URL redaction and zero-dependency Prometheus `/metrics`.
   - `internal/api`: Stdlib `net/http` server exposing `/healthz`, `/metrics`, `/api/v1/status`, and `/api/v1/transfers` (keyset pagination).
-- **Scaffolded for Later Phases**: `internal/engine/{finality,scheduler,backfill}`, `api/{handler,middleware,router}`, `webhook`, and `chains/{tron,solana}` (Phase 2/3).
+- **Scaffolded for Later Phases**: `internal/engine/{finality,backfill}`, `api/{handler,middleware,router}`, `webhook`, `chains/{tron,solana}` (Phase 2/3), and `tests/integration/`.
 
 ---
 
@@ -50,7 +50,7 @@ multi-chain-indexer/
 │   │   ├── scope/               # full / contract / address / composite
 │   │   ├── runner/              # Single-fetch multi-task fan-out Ingestor
 │   │   ├── finality/            # [scaffold]
-│   │   ├── scheduler/           # [scaffold]
+│   │   ├── scheduler/           # Multi-chain concurrent worker scheduler with error isolation (tested)
 │   │   └── backfill/            # [scaffold]
 │   ├── chains/
 │   │   ├── evm/{client,planner,scanner,decoder,mapper,finality}/

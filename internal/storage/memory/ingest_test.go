@@ -27,6 +27,11 @@ func TestIngestMemoryStoreIdempotencyKeysetAndRollback(t *testing.T) {
 	}); !errors.Is(err, coreerrors.ErrNetworkMismatch) {
 		t.Fatalf("expected ErrNetworkMismatch, got %v", err)
 	}
+	if err := st.SyncTasks(ctx, netID, []model.TaskSpec{
+		{TaskKey: "erc20_all", DecoderName: "erc20_transfer", DecoderVersion: "v1", ScopeName: "full", Enabled: true},
+	}); err != nil {
+		t.Fatalf("SyncTasks failed: %v", err)
+	}
 
 	blocks := []model.RawBlock{
 		{ChainNetworkID: netID, Height: 10, Hash: "0xh10", ParentHash: "0xh9"},

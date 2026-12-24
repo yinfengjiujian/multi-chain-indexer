@@ -1,0 +1,181 @@
+//go:build integration
+
+package integration
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/big"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	coreerrors "github.com/yinfengjiujian/multi-chain-indexer/internal/core/errors"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/storage/postgres"
+)
+
+// TestPostgresStoreEndToEnd 连接真实 PostgreSQL 验证防混库、任务落表、幂等写入、级联回滚、Keyset 分页与建议锁互斥。
+// TestPostgresStoreEndToEnd verifies identity checks, task sync, idempotency, cascade rollback, keyset paging, and advisory locks against real PostgreSQL.
+func TestPostgresStoreEndToEnd(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_DSN")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_DSN not set; skipping PostgreSQL integration test")
+	}
+
+	ctx := context.Background()
+	st, err := postgres.NewIngestPostgresStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewIngestPostgresStore failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// 使用独立测试网络名，并在测试结束时精确清理，绝不触碰真实 Sepolia 数据。
+	// Use an isolated network key and clean up only this test network on exit.
+	testNet := fmt.Sprintf("integration-test-%d", time.Now().UnixNano())
+	cleanupPool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("open cleanup pool: %v", err)
+	}
+	defer cleanupPool.Close()
+
+	ident := model.NetworkIdentity{
+		ChainType:     model.ChainTypeEVM,
+		Network:       testNet,
+		NativeChainID: "999999",
+		GenesisHash:   "0xintegration_genesis",
+	}
+	netID, err := st.EnsureNetwork(ctx, ident)
+	if err != nil {
+		t.Fatalf("EnsureNetwork failed: %v", err)
+	}
+	defer func() {
+		_, _ = cleanupPool.Exec(ctx, `DELETE FROM indexer_cursor WHERE chain_network_id = $1`, int64(netID))
+		_, _ = cleanupPool.Exec(ctx, `DELETE FROM indexer_task WHERE chain_network_id = $1`, int64(netID))
+		_, _ = cleanupPool.Exec(ctx, `DELETE FROM chain_block WHERE chain_network_id = $1`, int64(netID))
+		_, _ = cleanupPool.Exec(ctx, `DELETE FROM chain_token WHERE chain_network_id = $1`, int64(netID))
+		_, _ = cleanupPool.Exec(ctx, `DELETE FROM chain_network WHERE id = $1`, int64(netID))
+	}()
+
+	// 1. 验证防混库强校验：相同 network 但不同 chain_id 必须返回 ErrNetworkMismatch。
+	// 1. Verify anti-mixup guard returns ErrNetworkMismatch on chain_id conflict.
+	if _, err := st.EnsureNetwork(ctx, model.NetworkIdentity{
+		ChainType: model.ChainTypeEVM, Network: testNet, NativeChainID: "1",
+	}); !errors.Is(err, coreerrors.ErrNetworkMismatch) {
+		t.Fatalf("expected ErrNetworkMismatch, got %v", err)
+	}
+
+	// 2. 验证任务声明幂等同步写入 indexer_task 表。
+	// 2. Verify SyncTasks idempotently upserts indexer_task rows.
+	tasks := []model.TaskSpec{
+		{TaskKey: "it_erc20", DecoderName: "erc20_transfer", DecoderVersion: "v1", ScopeName: "full", Enabled: true},
+		{TaskKey: "it_erc721", DecoderName: "erc721_transfer", DecoderVersion: "v1", ScopeName: "full", Enabled: true},
+	}
+	if err := st.SyncTasks(ctx, netID, tasks); err != nil {
+		t.Fatalf("SyncTasks failed: %v", err)
+	}
+	if err := st.SyncTasks(ctx, netID, tasks); err != nil {
+		t.Fatalf("second SyncTasks failed: %v", err)
+	}
+	var taskCount int
+	if err := cleanupPool.QueryRow(ctx, `SELECT COUNT(*) FROM indexer_task WHERE chain_network_id = $1`, int64(netID)).Scan(&taskCount); err != nil || taskCount != 2 {
+		t.Fatalf("expected 2 indexer_task rows, got %d err=%v", taskCount, err)
+	}
+
+	// 3. 验证单事务写入 + 重复批次幂等防重（含 uint256 大金额无精度损失）。
+	// 3. Verify atomic batch writes and idempotent duplicate replay with exact uint256 amounts.
+	hugeAmount, _ := new(big.Int).SetString("115792089237316195423570985008687907853269984665640564039457584007913129639935", 10)
+	blocks := []model.RawBlock{
+		{ChainNetworkID: netID, Height: 100, Hash: "0xh100", ParentHash: "0xh99", Timestamp: 1000, Finality: model.FinalityConfirmed},
+		{ChainNetworkID: netID, Height: 101, Hash: "0xh101", ParentHash: "0xh100", Timestamp: 1012, Finality: model.FinalityConfirmed},
+	}
+	commits := []model.TaskCommit{
+		{
+			TaskKey: "it_erc20", LastBlock: 101, LastHash: "0xh101",
+			Records: []model.DecodedRecord{
+				{Kind: "erc20_transfer", Transfer: &model.DecodedTransfer{
+					ChainNetworkID: netID, BlockHeight: 100, TxHash: "0xtx1", EventIndex: "0",
+					TokenAddress: "0xtok1", FromAddress: "0xa", ToAddress: "0xb", Amount: hugeAmount,
+					TransferType: model.TransferTypeToken, DecoderName: "erc20_transfer", DecoderVersion: "v1",
+				}},
+				{Kind: "erc20_transfer", Transfer: &model.DecodedTransfer{
+					ChainNetworkID: netID, BlockHeight: 101, TxHash: "0xtx2", EventIndex: "1",
+					TokenAddress: "0xtok1", FromAddress: "0xb", ToAddress: "0xc", Amount: big.NewInt(42),
+					TransferType: model.TransferTypeToken, DecoderName: "erc20_transfer", DecoderVersion: "v1",
+				}},
+			},
+		},
+		{
+			TaskKey: "it_erc721", LastBlock: 101, LastHash: "0xh101",
+			Records: []model.DecodedRecord{
+				{Kind: "erc721_transfer", Transfer: &model.DecodedTransfer{
+					ChainNetworkID: netID, BlockHeight: 101, TxHash: "0xtx3", EventIndex: "2",
+					TokenAddress: "0xnft1", FromAddress: "0xa", ToAddress: "0xc", Amount: big.NewInt(1),
+					TransferType: model.TransferTypeNFT, DecoderName: "erc721_transfer", DecoderVersion: "v1",
+				}},
+			},
+		},
+	}
+	if err := st.SaveIngestBatch(ctx, netID, blocks, commits); err != nil {
+		t.Fatalf("first SaveIngestBatch failed: %v", err)
+	}
+	if err := st.SaveIngestBatch(ctx, netID, blocks, commits); err != nil {
+		t.Fatalf("duplicate SaveIngestBatch failed: %v", err)
+	}
+
+	// 4. 验证 Keyset 游标分页与 uint256 精度还原。
+	// 4. Verify keyset pagination ordering and exact uint256 round-trip precision.
+	page1, err := st.ListDecodedTransfers(ctx, model.DecodedTransferFilter{ChainNetworkID: netID, Limit: 2})
+	if err != nil || len(page1) != 2 || page1[0].Transfer.TxHash != "0xtx3" || page1[1].Transfer.TxHash != "0xtx2" {
+		t.Fatalf("unexpected page1: %+v err=%v", page1, err)
+	}
+	page2, err := st.ListDecodedTransfers(ctx, model.DecodedTransferFilter{
+		ChainNetworkID: netID, Limit: 2, HasCursor: true,
+		CursorBlock: page1[1].Transfer.BlockHeight, CursorID: page1[1].ID,
+	})
+	if err != nil || len(page2) != 1 || page2[0].Transfer.Amount.Cmp(hugeAmount) != 0 {
+		t.Fatalf("unexpected page2 or uint256 precision loss: %+v err=%v", page2, err)
+	}
+
+	// 5. 验证 ON DELETE CASCADE 回滚区块 101 后，交易/转账自动级联删除且游标回退到 100。
+	// 5. Verify ON DELETE CASCADE removes forked block 101 data and rewinds cursors to 100.
+	if err := st.RollbackNetworkFrom(ctx, netID, 101); err != nil {
+		t.Fatalf("RollbackNetworkFrom failed: %v", err)
+	}
+	tipH, tipHash, ok, err := st.GetNetworkCursor(ctx, netID)
+	if err != nil || !ok || tipH != 100 || tipHash != "0xh100" {
+		t.Fatalf("unexpected cursor after rollback: ok=%v h=%d hash=%q err=%v", ok, tipH, tipHash, err)
+	}
+	remaining, err := st.ListDecodedTransfers(ctx, model.DecodedTransferFilter{ChainNetworkID: netID, Limit: 10})
+	if err != nil || len(remaining) != 1 || remaining[0].Transfer.TxHash != "0xtx1" {
+		t.Fatalf("expected only block 100 transfer after cascade rollback, got %+v err=%v", remaining, err)
+	}
+	var reorgEvents int64
+	if err := cleanupPool.QueryRow(ctx, `SELECT reorg_events FROM indexer_cursor WHERE chain_network_id = $1 AND task_key = 'it_erc20'`, int64(netID)).Scan(&reorgEvents); err != nil || reorgEvents != 1 {
+		t.Fatalf("expected reorg_events=1, got %d err=%v", reorgEvents, err)
+	}
+
+	// 6. 验证专属连接会话级建议锁互斥：第二把锁必须返回 ErrLockHeld，释放后可重新获取。
+	// 6. Verify session advisory lock mutual exclusion on dedicated connections.
+	lockKey := int64(900000000) + int64(netID)
+	lock1, err := st.AcquireAdvisoryLock(ctx, lockKey)
+	if err != nil {
+		t.Fatalf("first AcquireAdvisoryLock failed: %v", err)
+	}
+	if _, err := st.AcquireAdvisoryLock(ctx, lockKey); !errors.Is(err, coreerrors.ErrLockHeld) {
+		_ = lock1.Release(ctx)
+		t.Fatalf("expected ErrLockHeld for concurrent lock, got %v", err)
+	}
+	if err := lock1.Release(ctx); err != nil {
+		t.Fatalf("Release failed: %v", err)
+	}
+	lock2, err := st.AcquireAdvisoryLock(ctx, lockKey)
+	if err != nil {
+		t.Fatalf("re-acquire after release failed: %v", err)
+	}
+	if err := lock2.Release(ctx); err != nil {
+		t.Fatalf("second Release failed: %v", err)
+	}
+}

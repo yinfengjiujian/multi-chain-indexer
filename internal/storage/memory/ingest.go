@@ -51,6 +51,7 @@ type IngestMemoryStore struct {
 	nextNetID    uint64
 	nextRowID    int64
 	networks     map[string]networkMeta
+	tasks        map[string]model.TaskSpec
 	blocks       map[ingestBlockKey]model.RawBlock
 	netCursors   map[uint64]networkCursor
 	taskCursors  map[string]networkCursor
@@ -72,6 +73,7 @@ func NewIngestMemoryStore() *IngestMemoryStore {
 		nextNetID:   1,
 		nextRowID:   1,
 		networks:    make(map[string]networkMeta),
+		tasks:       make(map[string]model.TaskSpec),
 		blocks:      make(map[ingestBlockKey]model.RawBlock),
 		netCursors:  make(map[uint64]networkCursor),
 		taskCursors: make(map[string]networkCursor),
@@ -100,6 +102,18 @@ func (m *IngestMemoryStore) EnsureNetwork(_ context.Context, ident model.Network
 	m.nextNetID++
 	m.networks[ident.Network] = networkMeta{id: id, identity: ident}
 	return id, nil
+}
+
+// SyncTasks 幂等写入或更新指定链网络的任务声明（与 IngestPostgresStore.SyncTasks 语义对齐）。
+// SyncTasks idempotently upserts task declarations for the given network, matching PostgreSQL semantics.
+func (m *IngestMemoryStore) SyncTasks(_ context.Context, chainNetworkID uint64, tasks []model.TaskSpec) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, t := range tasks {
+		key := fmt.Sprintf("%d:%s", chainNetworkID, t.TaskKey)
+		m.tasks[key] = t
+	}
+	return nil
 }
 
 // GetNetworkCursor 读取指定链网络当前已提交的游标高度与哈希。

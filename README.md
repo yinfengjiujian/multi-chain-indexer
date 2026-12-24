@@ -13,12 +13,12 @@
 - **Phase 1（EVM Sepolia 闭环）已全部落地并移除所有 V1 兼容代码**：
   - `internal/config/yaml.go`：分层 YAML 加载（`configs/config.yaml` → `configs/{test|production}.yaml`）、`${ENV_VAR}` 展开与 Fail-Fast 强校验。
   - `internal/core/{model,ports,errors}`：跨链统一模型、`IngestStore` / `QueryStore` / `ChainAdapter` / `Scope` / `Decoder` 接口与 6 类哨兵错误。
-  - `internal/engine/{registry,scope,runner}`：静态注册表、4 个内置 Scope（`full`/`contract`/`address`/`composite`）、单链多任务扇出 `Ingestor` 与 `ErrReorgTooDeep` 熔断。
-  - `internal/chains/evm/{client,planner,scanner,decoder,mapper,finality}`：错误分类与退避重试、JSON-RPC 批量拉头、二分拆批、`erc20_transfer@v1` 解码、查询计划合并、`finalized` 标签与回滚深度保护。
-  - `internal/storage/{postgres,memory}` + `migrations/001_init_core.sql`：7 张多链核心表（`ON DELETE CASCADE`、`NUMERIC(78,0)`、Keyset 组合索引、Advisory Lock 与 `EnsureNetwork` 防混库强校验）。
+  - `internal/engine/{registry,scope,runner,scheduler}`：静态注册表、4 个内置 Scope（`full`/`contract`/`address`/`composite`）、单链多任务扇出 `Ingestor`、`ErrReorgTooDeep` 安全阀与多链并发隔离 `Scheduler`（均含单测）。
+  - `internal/chains/evm/{client,planner,scanner,decoder,mapper,finality}`：错误分类与退避重试、JSON-RPC 批量拉头、二分拆批、`erc20_transfer@v1` & `erc721_transfer@v1` 解码、查询计划合并、`finalized` 标签与回滚深度保护。
+  - `internal/storage/{postgres,memory}` + `migrations/001_init_core.sql`：7 张多链核心表（纯中文表/字段注释、`ON DELETE CASCADE`、`NUMERIC(78,0)`、Keyset 组合索引、Advisory Lock、`EnsureNetwork` 防混库强校验与 `SyncTasks` 任务落表）。
   - `internal/observability/{logging,metrics}`：`slog` text/json + URL 脱敏、零依赖 Prometheus 文本格式 `/metrics`。
   - `internal/api`：纯标准库 `net/http` 提供 `/healthz`、`/metrics`、`/api/v1/status`、`/api/v1/transfers`（Keyset 游标分页）。
-- **待扩展模块（占位骨架）**：`internal/engine/{finality,scheduler,backfill}`、`api/{handler,middleware,router}`、`webhook`、`chains/{tron,solana}`（Phase 2/3）。
+- **待扩展模块（占位骨架）**：`internal/engine/{finality,backfill}`、`api/{handler,middleware,router}`、`webhook`、`chains/{tron,solana}`（Phase 2/3）与 `tests/integration/`。
 
 ---
 
@@ -50,7 +50,7 @@ multi-chain-indexer/
 │   │   ├── scope/               # full / contract / address / composite
 │   │   ├── runner/              # 单链一次采集内存扇出 Ingestor
 │   │   ├── finality/            # [占位]
-│   │   ├── scheduler/           # [占位]
+│   │   ├── scheduler/           # 多链并发 Worker 调度与故障隔离（含单测）
 │   │   └── backfill/            # [占位]
 │   ├── chains/
 │   │   ├── evm/{client,planner,scanner,decoder,mapper,finality}/

@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -72,17 +73,80 @@ func (p *IngestPostgresStore) EnsureNetwork(ctx context.Context, ident model.Net
 	return uint64(id), nil
 }
 
-// TryAdvisoryLock 尝试获取 PostgreSQL 会话级建议锁，防止多实例并发双写同一游标。
-// TryAdvisoryLock attempts to acquire a PostgreSQL session advisory lock to prevent duplicate writers.
-func (p *IngestPostgresStore) TryAdvisoryLock(ctx context.Context, lockKey int64) (bool, error) {
+// SyncTasks 将配置文件中的任务声明幂等同步写入 indexer_task 表，便于在数据库直接查看每条链的任务配置。
+// SyncTasks idempotently upserts task declarations from config into indexer_task for visibility and tracking.
+func (p *IngestPostgresStore) SyncTasks(ctx context.Context, chainNetworkID uint64, tasks []model.TaskSpec) error {
+	for _, t := range tasks {
+		// 将 ScopeParams 序列化为 JSONB 字符串；空参数使用 "{}"。
+		// Marshal ScopeParams into JSONB bytes, defaulting empty params to "{}".
+		rawParams := []byte("{}")
+		if len(t.ScopeParams) > 0 {
+			encoded, err := json.Marshal(t.ScopeParams)
+			if err != nil {
+				return fmt.Errorf("marshal scope_params for task %q: %w", t.TaskKey, err)
+			}
+			rawParams = encoded
+		}
+		if _, err := p.pool.Exec(ctx,
+			`INSERT INTO indexer_task
+			 (chain_network_id, task_key, decoder_name, decoder_version, scope_name, scope_params, start_height, is_enabled, updated_at)
+			 VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, NOW())
+			 ON CONFLICT (chain_network_id, task_key) DO UPDATE
+			 SET decoder_name = EXCLUDED.decoder_name,
+			     decoder_version = EXCLUDED.decoder_version,
+			     scope_name = EXCLUDED.scope_name,
+			     scope_params = EXCLUDED.scope_params,
+			     start_height = EXCLUDED.start_height,
+			     is_enabled = EXCLUDED.is_enabled,
+			     updated_at = NOW()`,
+			int64(chainNetworkID), t.TaskKey, t.DecoderName, t.DecoderVersion,
+			t.ScopeName, string(rawParams), int64(t.StartHeight), t.Enabled,
+		); err != nil {
+			return fmt.Errorf("upsert indexer_task %q: %w", t.TaskKey, err)
+		}
+	}
+	return nil
+}
+
+// AdvisoryLock 持有专属 PostgreSQL 连接以保持会话级建议锁有效，调用 Release 解锁并归还连接。
+// AdvisoryLock holds a dedicated PostgreSQL connection to keep a session advisory lock active until Release is called.
+type AdvisoryLock struct {
+	conn *pgxpool.Conn
+	key  int64
+}
+
+// Release 释放会话级建议锁并将专属连接归还连接池。
+// Release unlocks the session advisory lock and returns the dedicated connection to the pool.
+func (l *AdvisoryLock) Release(ctx context.Context) error {
+	if l == nil || l.conn == nil {
+		return nil
+	}
+	conn := l.conn
+	l.conn = nil
+	_, err := conn.Exec(ctx, `SELECT pg_advisory_unlock($1)`, l.key)
+	conn.Release()
+	return err
+}
+
+// AcquireAdvisoryLock 占用独立连接获取会话级建议锁，避免还回连接池后锁语义错乱。
+// AcquireAdvisoryLock acquires a session advisory lock on a dedicated connection to prevent duplicate writers.
+func (p *IngestPostgresStore) AcquireAdvisoryLock(ctx context.Context, lockKey int64) (*AdvisoryLock, error) {
+	// 从连接池单独借出一条连接并长期持有，直到 Release 调用。
+	// Borrow a dedicated connection from the pool and hold it until Release is called.
+	conn, err := p.pool.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var acquired bool
-	if err := p.pool.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, lockKey).Scan(&acquired); err != nil {
-		return false, err
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, lockKey).Scan(&acquired); err != nil {
+		conn.Release()
+		return nil, err
 	}
 	if !acquired {
-		return false, coreerrors.ErrLockHeld
+		conn.Release()
+		return nil, coreerrors.ErrLockHeld
 	}
-	return true, nil
+	return &AdvisoryLock{conn: conn, key: lockKey}, nil
 }
 
 // GetNetworkCursor 读取指定链网络当前已提交的最小共同游标进度。

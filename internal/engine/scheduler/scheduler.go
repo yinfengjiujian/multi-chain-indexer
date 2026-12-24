@@ -1,0 +1,103 @@
+package scheduler
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+)
+
+// Worker 描述单条链网络在 Scheduler 中的独立运行单元（彼此隔离，互不阻塞）。
+// Worker represents a single chain network loop managed independently by the Scheduler.
+type Worker struct {
+	Network      string
+	PollInterval time.Duration
+	SyncOnce     func(ctx context.Context) (uint64, error)
+	OnSynced     func(blocks uint64)
+	OnError      func(err error)
+}
+
+// Scheduler 负责并发启动多条链的 Worker 协程，并在收到退出信号时统一优雅停机。
+// Scheduler runs multiple chain workers concurrently and coordinates graceful shutdown on context cancellation.
+type Scheduler struct {
+	workers []Worker
+	log     *slog.Logger
+}
+
+// New 校验并创建多链并发 Scheduler 实例。
+// New validates workers and constructs a multi-chain Scheduler.
+func New(logger *slog.Logger, workers ...Worker) (*Scheduler, error) {
+	if len(workers) == 0 {
+		return nil, fmt.Errorf("scheduler requires at least one worker")
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	copied := make([]Worker, len(workers))
+	for i, w := range workers {
+		if w.SyncOnce == nil {
+			return nil, fmt.Errorf("worker %q must define SyncOnce", w.Network)
+		}
+		if w.PollInterval <= 0 {
+			w.PollInterval = 5 * time.Second
+		}
+		copied[i] = w
+	}
+	return &Scheduler{workers: copied, log: logger}, nil
+}
+
+// Run 为每条链启动独立协程并行执行 SyncOnce 循环，直到 ctx 被取消且所有协程安全退出。
+// Run spawns one goroutine per worker and blocks until ctx is canceled and all workers exit cleanly.
+func (s *Scheduler) Run(ctx context.Context) error {
+	// WaitGroup 类似 Java 的 CountDownLatch：等待所有链协程都退出后再返回。
+	// WaitGroup mirrors Java's CountDownLatch, waiting for all worker goroutines to finish.
+	var wg sync.WaitGroup
+	for _, w := range s.workers {
+		wg.Add(1)
+		// 将 worker 作为函数参数显式传入 goroutine，避免闭包误共享变量。
+		// Pass worker explicitly to the goroutine to isolate each chain loop.
+		go func(worker Worker) {
+			defer wg.Done()
+			s.runWorker(ctx, worker)
+		}(w)
+	}
+	wg.Wait()
+	return ctx.Err()
+}
+
+// runWorker 执行单条链的轮询同步循环；单条链报错只记录并重试，绝不拖垮其他链。
+// runWorker executes one chain's polling loop; errors stay isolated to this worker and retry next tick.
+func (s *Scheduler) runWorker(ctx context.Context, w Worker) {
+	s.log.Info("chain worker started", "network", w.Network, "pollInterval", w.PollInterval)
+	defer s.log.Info("chain worker stopped", "network", w.Network)
+
+	for {
+		synced, err := w.SyncOnce(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if w.OnError != nil {
+				w.OnError(err)
+			}
+			s.log.Error("chain sync iteration failed", "network", w.Network, "err", err)
+		} else if synced > 0 && w.OnSynced != nil {
+			w.OnSynced(synced)
+		}
+
+		// 若本轮追到新块则仅等 10ms 立即追赶下一批；否则等待配置的 PollInterval。
+		// Catch up quickly (10ms) when new blocks arrived; otherwise sleep PollInterval.
+		wait := w.PollInterval
+		if synced > 0 && err == nil {
+			wait = 10 * time.Millisecond
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}

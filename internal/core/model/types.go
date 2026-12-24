@@ -175,3 +175,15 @@ type StoredTransfer struct {
 	TaskKey  string
 	Transfer DecodedTransfer
 }
+
+// TaskSpec 描述需要同步登记到 indexer_task 表的任务配置快照。
+// TaskSpec describes a task declaration snapshot synced into the indexer_task registry table.
+type TaskSpec struct {
+	TaskKey        string
+	DecoderName    string
+	DecoderVersion string
+	ScopeName      string
+	ScopeParams    map[string]any
+	StartHeight    uint64
+	Enabled        bool
+}

@@ -65,6 +65,9 @@ func BuildDefaultRegistries() (*Registries, error) {
 	if err := decoders.Register(decoder.NewERC20TransferDecoder()); err != nil {
 		return nil, err
 	}
+	if err := decoders.Register(decoder.NewERC721TransferDecoder()); err != nil {
+		return nil, err
+	}
 	return &Registries{Scopes: scopes, Decoders: decoders}, nil
 }
 

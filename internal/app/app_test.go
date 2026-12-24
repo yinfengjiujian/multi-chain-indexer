@@ -86,6 +86,7 @@ func TestBuildRegistriesAndTasks(t *testing.T) {
 		Adapter: model.ChainTypeEVM,
 		Tasks: []config.TaskConfig{
 			{TaskKey: "all", Decoder: "erc20_transfer", DecoderVersion: "v1", Scope: "full", Enabled: true},
+			{TaskKey: "nft_all", Decoder: "erc721_transfer", DecoderVersion: "v1", Scope: "full", Enabled: true},
 			{TaskKey: "disabled_task", Decoder: "erc20_transfer", DecoderVersion: "v1", Scope: "contract", Enabled: false},
 			{TaskKey: "usdc", Decoder: "erc20_transfer", DecoderVersion: "v1", Scope: "contract", ScopeParams: map[string]any{"contracts": []string{"0xUSDC"}}, Enabled: true},
 		},
@@ -93,7 +94,7 @@ func TestBuildRegistriesAndTasks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildTaskBindings failed: %v", err)
 	}
-	if len(bindings) != 2 || bindings[0].TaskKey != "all" || bindings[1].TaskKey != "usdc" {
+	if len(bindings) != 3 || bindings[0].TaskKey != "all" || bindings[1].TaskKey != "nft_all" || bindings[2].TaskKey != "usdc" {
 		t.Fatalf("unexpected bindings: %+v", bindings)
 	}
 }
