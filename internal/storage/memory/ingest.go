@@ -278,6 +278,37 @@ func (m *IngestMemoryStore) ListDecodedTransfers(_ context.Context, filter model
 	return matched, nil
 }
 
+// ListTaskOverviews 返回指定链网络下所有任务声明及其最新游标进度与 Reorg 计数。
+// ListTaskOverviews returns all task declarations joined with cursor progress and reorg counts in memory.
+func (m *IngestMemoryStore) ListTaskOverviews(_ context.Context, chainNetworkID uint64) ([]model.TaskOverview, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	prefix := fmt.Sprintf("%d:", chainNetworkID)
+	netReorgs := m.netCursors[chainNetworkID].reorgEvents
+	var out []model.TaskOverview
+	for key, spec := range m.tasks {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		tc := m.taskCursors[key]
+		out = append(out, model.TaskOverview{
+			TaskKey:           spec.TaskKey,
+			DecoderName:       spec.DecoderName,
+			DecoderVersion:    spec.DecoderVersion,
+			ScopeName:         spec.ScopeName,
+			Enabled:           spec.Enabled,
+			LastScannedHeight: tc.height,
+			LastBlockHash:     tc.hash,
+			ReorgEvents:       netReorgs,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].TaskKey < out[j].TaskKey
+	})
+	return out, nil
+}
+
 // Close 为空操作。
 // Close is a no-op.
 func (m *IngestMemoryStore) Close() error { return nil }

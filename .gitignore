@@ -7,6 +7,8 @@
 # Build artifacts & local data
 bin/
 dist/
+web/node_modules/
+web/dist/
 *.log
 *.db
 .DS_Store

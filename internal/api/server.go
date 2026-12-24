@@ -33,12 +33,13 @@ type transferDTO struct {
 type Server struct {
 	store          ports.QueryStore
 	adapter        ports.ChainAdapter
+	auth           *AuthManager
 	chainNetworkID uint64
 	mux            *http.ServeMux
 }
 
-// NewServer 创建并注册 /healthz、/api/v1/status 与 /api/v1/transfers 路由。
-// NewServer creates a Server and registers /healthz, /api/v1/status, and /api/v1/transfers routes.
+// NewServer 创建并注册 /healthz、/api/v1/status、/api/v1/tasks 与 /api/v1/transfers 路由。
+// NewServer creates a Server and registers /healthz, /api/v1/status, /api/v1/tasks, and /api/v1/transfers routes.
 func NewServer(store ports.QueryStore, adapter ports.ChainAdapter, chainNetworkID uint64) *Server {
 	s := &Server{
 		store:          store,
@@ -47,8 +48,18 @@ func NewServer(store ports.QueryStore, adapter ports.ChainAdapter, chainNetworkI
 		mux:            http.NewServeMux(),
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
-	s.mux.HandleFunc("GET /api/v1/status", s.handleStatus)
-	s.mux.HandleFunc("GET /api/v1/transfers", s.handleTransfers)
+	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	s.mux.HandleFunc("GET /api/v1/auth/me", s.requireAuth(s.handleMe))
+	s.mux.HandleFunc("GET /api/v1/status", s.requireAuth(s.handleStatus))
+	s.mux.HandleFunc("GET /api/v1/tasks", s.requireAuth(s.handleTasks))
+	s.mux.HandleFunc("GET /api/v1/transfers", s.requireAuth(s.handleTransfers))
+	return s
+}
+
+// WithAuth 启用后台管理登录鉴权（保护 /api/v1/* 接口，/healthz 与 /metrics 保持开放）。
+// WithAuth enables bearer-token authentication for /api/v1/* routes while keeping /healthz and /metrics open.
+func (s *Server) WithAuth(auth *AuthManager) *Server {
+	s.auth = auth
 	return s
 }
 
@@ -117,6 +128,23 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleTasks 处理 GET /api/v1/tasks，返回当前网络的任务清单、游标高度与累计 Reorg 次数。
+// handleTasks handles GET /api/v1/tasks, returning tasks alongside cursor tips and reorg counts.
+func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
+	items, err := s.store.ListTaskOverviews(r.Context(), s.chainNetworkID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	if items == nil {
+		items = []model.TaskOverview{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items": items,
+		"count": len(items),
+	})
 }
 
 // handleTransfers 处理 GET /api/v1/transfers，支持 Keyset 游标分页（cursor_block / cursor_id）。

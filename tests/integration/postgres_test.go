@@ -157,6 +157,13 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 		t.Fatalf("expected reorg_events=1, got %d err=%v", reorgEvents, err)
 	}
 
+	// 5.5 验证 ListTaskOverviews 联表查询任务与游标、reorg_events。
+	// 5.5 Verify ListTaskOverviews LEFT JOINs tasks, cursors, and reorg counts.
+	overviews, err := st.ListTaskOverviews(ctx, netID)
+	if err != nil || len(overviews) != 2 || overviews[0].LastScannedHeight != 100 || overviews[0].ReorgEvents != 1 {
+		t.Fatalf("unexpected task overviews: %+v err=%v", overviews, err)
+	}
+
 	// 6. 验证专属连接会话级建议锁互斥：第二把锁必须返回 ErrLockHeld，释放后可重新获取。
 	// 6. Verify session advisory lock mutual exclusion on dedicated connections.
 	lockKey := int64(900000000) + int64(netID)

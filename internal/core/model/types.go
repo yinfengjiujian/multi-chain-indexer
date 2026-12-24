@@ -187,3 +187,16 @@ type TaskSpec struct {
 	StartHeight    uint64
 	Enabled        bool
 }
+
+// TaskOverview 汇总任务配置与对应的最新游标进度及 Reorg 回滚次数，供 /api/v1/tasks 展示。
+// TaskOverview combines task configuration with its latest cursor progress and reorg count for /api/v1/tasks.
+type TaskOverview struct {
+	TaskKey           string `json:"taskKey"`
+	DecoderName       string `json:"decoderName"`
+	DecoderVersion    string `json:"decoderVersion"`
+	ScopeName         string `json:"scopeName"`
+	Enabled           bool   `json:"enabled"`
+	LastScannedHeight uint64 `json:"lastScannedHeight"`
+	LastBlockHash     string `json:"lastBlockHash"`
+	ReorgEvents       uint64 `json:"reorgEvents"`
+}

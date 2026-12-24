@@ -32,4 +32,7 @@ type QueryStore interface {
 	// ListDecodedTransfers 按 (block_number DESC, id DESC) 执行 Keyset 游标分页查询。
 	// ListDecodedTransfers executes keyset-paginated queries ordered by (block_number DESC, id DESC).
 	ListDecodedTransfers(ctx context.Context, filter model.DecodedTransferFilter) ([]model.StoredTransfer, error)
+	// ListTaskOverviews 查询指定链网络下的全部任务配置与最新游标进度、Reorg 计数。
+	// ListTaskOverviews returns all tasks alongside cursor progress and reorg counts for the given network.
+	ListTaskOverviews(ctx context.Context, chainNetworkID uint64) ([]model.TaskOverview, error)
 }

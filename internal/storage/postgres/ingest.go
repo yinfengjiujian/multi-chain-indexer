@@ -428,6 +428,39 @@ func (p *IngestPostgresStore) ListDecodedTransfers(ctx context.Context, filter m
 	return out, rows.Err()
 }
 
+// ListTaskOverviews 联表查询指定链网络的 indexer_task 与 indexer_cursor，返回任务状态及 Reorg 统计。
+// ListTaskOverviews LEFT JOINs indexer_task and indexer_cursor for the network to return task status and reorg counts.
+func (p *IngestPostgresStore) ListTaskOverviews(ctx context.Context, chainNetworkID uint64) ([]model.TaskOverview, error) {
+	rows, err := p.pool.Query(ctx,
+		`SELECT t.task_key, t.decoder_name, t.decoder_version, t.scope_name, t.is_enabled,
+		        COALESCE(c.last_scanned_height, 0), COALESCE(c.last_block_hash, ''), COALESCE(c.reorg_events, 0)
+		 FROM indexer_task t
+		 LEFT JOIN indexer_cursor c
+		   ON c.chain_network_id = t.chain_network_id AND c.task_key = t.task_key
+		 WHERE t.chain_network_id = $1
+		 ORDER BY t.id ASC`,
+		int64(chainNetworkID),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []model.TaskOverview
+	for rows.Next() {
+		var item model.TaskOverview
+		var height, reorgs int64
+		if err := rows.Scan(&item.TaskKey, &item.DecoderName, &item.DecoderVersion, &item.ScopeName,
+			&item.Enabled, &height, &item.LastBlockHash, &reorgs); err != nil {
+			return nil, err
+		}
+		item.LastScannedHeight = uint64(height)
+		item.ReorgEvents = uint64(reorgs)
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
 // Close 关闭底层 PostgreSQL 连接池。
 // Close closes the underlying PostgreSQL connection pool.
 func (p *IngestPostgresStore) Close() error {

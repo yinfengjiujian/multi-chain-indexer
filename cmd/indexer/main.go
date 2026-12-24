@@ -234,9 +234,34 @@ func run(ctx context.Context, stop context.CancelFunc, mode app.Mode, basePath, 
 		logger.Info("chain worker ready", "network", target.Key, "networkID", netID, "chainID", ident.NativeChainID, "enabledTasks", len(tasks))
 	}
 
-	// 8. 装配并按模式启动 HTTP API 服务（默认查询首条启用链）。
-	// 8. Wire and start the HTTP API server (serving the first enabled chain by default).
+	// 8. 装配并按模式启动 HTTP API 服务（配置 ADMIN_USER / ADMIN_PASS，测试环境默认 admin / admin123）。
+	// 8. Wire the HTTP API server with admin auth (test env defaults to admin / admin123; required in prod).
+	adminUser := os.Getenv("ADMIN_USER")
+	adminPass := os.Getenv("ADMIN_PASS")
+	if cfg.Environment == model.EnvTest {
+		if adminUser == "" {
+			adminUser = "admin"
+		}
+		if adminPass == "" {
+			adminPass = "admin123"
+		}
+	}
+	var authMgr *api.AuthManager
+	if adminUser != "" || adminPass != "" {
+		authMgr, err = api.NewAuthManager(api.AuthConfig{
+			Username: adminUser,
+			Password: adminPass,
+			Secret:   os.Getenv("ADMIN_TOKEN_SECRET"),
+		})
+		if err != nil {
+			return err
+		}
+	} else if cfg.Environment == model.EnvProduction {
+		return errors.New("ADMIN_USER and ADMIN_PASS must be configured in production")
+	}
+
 	httpSrv := api.NewServer(st, primaryAdapter, primaryNetID).
+		WithAuth(authMgr).
 		WithMetrics(met.Handler()).
 		NewHTTPServer(cfg.Server.Addr, cfg.Server.ReadTimeout, cfg.Server.WriteTimeout)
 

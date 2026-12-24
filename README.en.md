@@ -18,7 +18,8 @@ An extensible **multi-chain indexing platform in Go** using **`go-ethereum` and 
   - `internal/storage/{postgres,memory}` + `migrations/001_init_core.sql`: 7 core multi-chain tables (Chinese DB comments, `ON DELETE CASCADE`, `NUMERIC(78,0)`, keyset composite indexes, advisory lock, `EnsureNetwork` mismatch guard, and `SyncTasks`).
   - `internal/observability/{logging,metrics}`: `slog` text/json logger with URL redaction and zero-dependency Prometheus `/metrics`.
   - `internal/api`: Stdlib `net/http` server exposing `/healthz`, `/metrics`, `/api/v1/status`, and `/api/v1/transfers` (keyset pagination).
-- **Scaffolded for Later Phases**: `internal/engine/{finality,backfill}`, `api/{handler,middleware,router}`, `webhook`, `chains/{tron,solana}` (Phase 2/3), and `tests/integration/`.
+  - `web/`: **Vue 3 + TypeScript + Vite** console (status cards, task/address/token filters, `TOKEN`/`NFT` badges, and keyset pagination).
+- **Scaffolded for Later Phases**: `internal/engine/{finality,backfill}`, `api/{handler,middleware,router}`, `webhook`, and `chains/{tron,solana}` (Phase 2/3).
 
 ---
 
@@ -61,8 +62,9 @@ multi-chain-indexer/
 │   ├── webhook/                 # [scaffold]
 │   └── observability/{logging,metrics}/
 ├── migrations/                  # 001_init_core.sql + embed.go
+├── web/                         # Vue 3 + TypeScript + Vite console
 ├── deployments/                 # [scaffold] test / production
-├── tests/                       # [scaffold] integration / fixtures
+├── tests/                       # integration/ (real PG tests) & fixtures/
 └── docs/                        # Multi-chain architecture blueprint
 ```
 
@@ -105,6 +107,7 @@ docker compose config -q
 | `GET /healthz` | Liveness check |
 | `GET /metrics` | Prometheus 0.0.4 text-format metrics |
 | `GET /api/v1/status` | Network cursor tip, chain head & lag |
+| `GET /api/v1/tasks` | Task declarations, per-task cursor heights & reorg counts |
 | `GET /api/v1/transfers?task_key=&token=&address=&limit=&cursor_block=&cursor_id=` | Keyset-paginated decoded transfer history |
 
 ---

@@ -30,6 +30,12 @@ func TestAPIEndpoints(t *testing.T) {
 	bob := "0x2222222222222222222222222222222222222222"
 	tok := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
+	if err := mem.SyncTasks(ctx, netID, []model.TaskSpec{
+		{TaskKey: "erc20_all", DecoderName: "erc20_transfer", DecoderVersion: "v1", ScopeName: "full", Enabled: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := mem.SaveIngestBatch(ctx, netID, []model.RawBlock{
 		{ChainNetworkID: netID, Height: 10, Hash: "0xh10", ParentHash: "0xh9", Timestamp: 1000},
 		{ChainNetworkID: netID, Height: 11, Hash: "0xh11", ParentHash: "0xh10", Timestamp: 1012},
@@ -86,6 +92,23 @@ func TestAPIEndpoints(t *testing.T) {
 	}
 	if !statusResp.Synced || statusResp.LastBlock != 11 {
 		t.Fatalf("unexpected status: %+v", statusResp)
+	}
+
+	// /api/v1/tasks
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/tasks", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tasks code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var tasksResp struct {
+		Count int                  `json:"count"`
+		Items []model.TaskOverview `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &tasksResp); err != nil {
+		t.Fatal(err)
+	}
+	if tasksResp.Count != 1 || tasksResp.Items[0].TaskKey != "erc20_all" || tasksResp.Items[0].LastScannedHeight != 11 {
+		t.Fatalf("unexpected tasks response: %+v", tasksResp)
 	}
 
 	// /api/v1/transfers 第一页（limit=1）
