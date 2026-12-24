@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"hash/fnv"
 	"log/slog"
 	"net/http"
 	"os"
@@ -107,12 +108,16 @@ func run(ctx context.Context, stop context.CancelFunc, mode app.Mode, basePath, 
 
 	// 4. 初始化共享存储实例（配置了 DSN 用 PostgreSQL，留空则退回内存模式）。
 	// 4. Initialize the shared store (PostgreSQL when DSN is set, otherwise in-memory).
-	var st networkStore
+	var (
+		st      networkStore
+		pgStore *postgres.IngestPostgresStore
+	)
 	if cfg.Database.DSN != "" {
 		pg, err := postgres.NewIngestPostgresStore(ctx, cfg.Database.DSN)
 		if err != nil {
 			return err
 		}
+		pgStore = pg
 		st = pg
 		logger.Info("using PostgreSQL store", "env", cfg.Environment, "chains", len(targets))
 	} else {
@@ -137,6 +142,7 @@ func run(ctx context.Context, stop context.CancelFunc, mode app.Mode, basePath, 
 	// 7. For each enabled chain, dial RPC, verify identity, sync indexer_task rows, and build a Worker.
 	var (
 		workers        []scheduler.Worker
+		netTargets     []api.NetworkTarget
 		primaryAdapter ports.ChainAdapter
 		primaryNetID   uint64
 	)
@@ -188,6 +194,23 @@ func run(ctx context.Context, stop context.CancelFunc, mode app.Mode, basePath, 
 		if primaryAdapter == nil {
 			primaryAdapter = adapter
 			primaryNetID = netID
+		}
+		netTargets = append(netTargets, api.NetworkTarget{
+			Network:        target.Key,
+			ChainNetworkID: netID,
+			Adapter:        adapter,
+		})
+
+		// 若为索引模式且启用了 PostgreSQL，获取专属连接的会话级建议锁防止双实例双写。
+		// Acquire a dedicated PostgreSQL advisory lock in indexer/all mode to prevent duplicate writers.
+		if pgStore != nil && (mode == app.ModeAll || mode == app.ModeIndexer) {
+			lockKey := networkLockKey(target.Key)
+			lock, err := pgStore.AcquireAdvisoryLock(ctx, lockKey)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = lock.Release(context.Background()) }()
+			logger.Info("acquired advisory lock", "network", target.Key, "lockKey", lockKey)
 		}
 
 		// 装配该链所有启用任务的 Scope + Decoder 绑定。
@@ -261,7 +284,9 @@ func run(ctx context.Context, stop context.CancelFunc, mode app.Mode, basePath, 
 	}
 
 	httpSrv := api.NewServer(st, primaryAdapter, primaryNetID).
+		WithNetworks(netTargets...).
 		WithAuth(authMgr).
+		WithLogger(logger).
 		WithMetrics(met.Handler()).
 		NewHTTPServer(cfg.Server.Addr, cfg.Server.ReadTimeout, cfg.Server.WriteTimeout)
 
@@ -316,4 +341,12 @@ func toTaskSpecs(tasks []config.TaskConfig) []model.TaskSpec {
 		})
 	}
 	return out
+}
+
+// networkLockKey 将网络标识稳定映射为 PostgreSQL Advisory Lock 所需的 int64 键值。
+// networkLockKey hashes a network key into a deterministic int64 key for PostgreSQL advisory locking.
+func networkLockKey(network string) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("mci:" + network))
+	return int64(h.Sum64() & 0x7fffffffffffffff)
 }

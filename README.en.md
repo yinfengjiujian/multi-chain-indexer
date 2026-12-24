@@ -108,9 +108,10 @@ docker compose config -q
 | `GET /metrics` | Prometheus 0.0.4 text-format metrics (public) |
 | `POST /api/v1/auth/login` | Admin login returning HMAC-SHA256 bearer token (test default: `admin` / `admin123`) |
 | `GET /api/v1/auth/me` | Verify current bearer token and return username |
-| `GET /api/v1/status` | Network cursor tip, chain head & lag |
-| `GET /api/v1/tasks` | Task declarations, per-task cursor heights & reorg counts |
-| `GET /api/v1/transfers?task_key=&token=&address=&limit=&cursor_block=&cursor_id=` | Keyset-paginated decoded transfer history |
+| `GET /api/v1/chains` | List all registered chain networks (`?network=` switches active chain) |
+| `GET /api/v1/status?network=` | Network cursor tip, chain head & lag |
+| `GET /api/v1/tasks?network=` | Task declarations, per-task cursor heights & reorg counts |
+| `GET /api/v1/transfers?network=&task_key=&token=&address=&limit=&cursor_block=&cursor_id=` | Keyset-paginated decoded transfer history |
 
 ---
 

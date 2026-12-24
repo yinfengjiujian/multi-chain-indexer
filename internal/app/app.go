@@ -62,6 +62,9 @@ func BuildDefaultRegistries() (*Registries, error) {
 		return nil, err
 	}
 	decoders := registry.NewDecoderRegistry()
+	if err := decoders.Register(decoder.NewNativeTransferDecoder()); err != nil {
+		return nil, err
+	}
 	if err := decoders.Register(decoder.NewERC20TransferDecoder()); err != nil {
 		return nil, err
 	}

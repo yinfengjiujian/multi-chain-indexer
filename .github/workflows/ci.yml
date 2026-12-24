@@ -23,8 +23,22 @@ permissions:
 
 jobs:
   test-and-build:
-    name: Vet, Test (-race), and Build
+    name: Vet, Test (-race), PG Integration, and Build
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: indexer
+          POSTGRES_PASSWORD: indexer
+          POSTGRES_DB: multi_chain_indexer
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U indexer -d multi_chain_indexer"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -34,5 +48,25 @@ jobs:
       - run: go mod verify
       - run: go vet ./...
       - run: go test -count=1 -race -cover ./...
+      - name: PostgreSQL integration tests
+        env:
+          TEST_DATABASE_DSN: postgres://indexer:indexer@127.0.0.1:5432/multi_chain_indexer?sslmode=disable
+        run: go test -v -count=1 -race -tags=integration ./tests/integration/...
       - run: CGO_ENABLED=0 go build -o ./bin/multi-chain-indexer ./cmd/indexer
       - run: docker compose config -q
+
+  web-build:
+    name: Vue Typecheck and Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run build

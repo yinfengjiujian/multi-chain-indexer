@@ -157,4 +157,48 @@ func TestAPIEndpoints(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid cursor, got %d", rec.Code)
 	}
+
+	// 验证多链注册与 ?network= 切换及未知网络返回 400。
+	// Verify /api/v1/chains, ?network= switching, and 400 on unknown network.
+	netID2, err := mem.EnsureNetwork(ctx, model.NetworkIdentity{
+		ChainType: model.ChainTypeEVM, Network: "base-sepolia", NativeChainID: "84532",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	multiSrv := NewServer(mem, nil, netID).WithNetworks(
+		NetworkTarget{Network: "ethereum-sepolia", ChainNetworkID: netID},
+		NetworkTarget{Network: "base-sepolia", ChainNetworkID: netID2},
+	).Handler()
+
+	rec = httptest.NewRecorder()
+	multiSrv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/chains", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chains code=%d", rec.Code)
+	}
+	var chainsResp struct {
+		Count int `json:"count"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &chainsResp); err != nil || chainsResp.Count != 2 {
+		t.Fatalf("expected 2 chains, got %+v err=%v", chainsResp, err)
+	}
+
+	rec = httptest.NewRecorder()
+	multiSrv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/status?network=base-sepolia", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("base-sepolia status code=%d", rec.Code)
+	}
+	var baseStatus struct {
+		ChainNetworkID uint64 `json:"chainNetworkId"`
+		Synced         bool   `json:"synced"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &baseStatus); err != nil || baseStatus.ChainNetworkID != netID2 || baseStatus.Synced {
+		t.Fatalf("unexpected base status: %+v err=%v", baseStatus, err)
+	}
+
+	rec = httptest.NewRecorder()
+	multiSrv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/status?network=unknown", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown network, got %d", rec.Code)
+	}
 }

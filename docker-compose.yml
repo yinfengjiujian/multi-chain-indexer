@@ -27,6 +27,9 @@ services:
       APP_ENV: test
       SEPOLIA_RPC_URL: ${SEPOLIA_RPC_URL:-https://ethereum-sepolia-rpc.publicnode.com}
       TEST_DATABASE_DSN: postgres://${POSTGRES_USER:-indexer}:${POSTGRES_PASSWORD:-indexer}@postgres:5432/${POSTGRES_DB:-multi_chain_indexer}?sslmode=disable
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASS: ${ADMIN_PASS:-admin123}
+      ADMIN_TOKEN_SECRET: ${ADMIN_TOKEN_SECRET:-}
     ports:
       - "127.0.0.1:${HTTP_PORT:-18080}:18080"
     healthcheck:

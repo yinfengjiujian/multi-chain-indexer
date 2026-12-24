@@ -108,9 +108,10 @@ docker compose config -q
 | `GET /metrics` | Prometheus 0.0.4 文本格式指标（公开） |
 | `POST /api/v1/auth/login` | 后台登录，返回 HMAC-SHA256 Bearer Token（测试默认 `admin` / `admin123`） |
 | `GET /api/v1/auth/me` | 校验当前 Token 并返回用户名 |
-| `GET /api/v1/status` | 当前网络游标高度、哈希、链头高度与延迟 |
-| `GET /api/v1/tasks` | 任务配置列表、各任务游标高度与累计 Reorg 回滚次数 |
-| `GET /api/v1/transfers?task_key=&token=&address=&limit=&cursor_block=&cursor_id=` | Keyset 游标分页查询解码后的转账记录 |
+| `GET /api/v1/chains` | 列出当前已注册的全部链网络（`?network=` 支持多链切换） |
+| `GET /api/v1/status?network=` | 当前网络游标高度、哈希、链头高度与延迟 |
+| `GET /api/v1/tasks?network=` | 任务配置列表、各任务游标高度与累计 Reorg 回滚次数 |
+| `GET /api/v1/transfers?network=&task_key=&token=&address=&limit=&cursor_block=&cursor_id=` | Keyset 游标分页查询解码后的转账记录 |
 
 ---
 

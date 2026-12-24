@@ -628,7 +628,7 @@ flowchart TD
 | 阶段 | 核心目标 | 完成标志（Acceptance） |
 |---|---|---|
 | **Stage 1：当前 EVM 单链稳固（原 Phase 1）** | ✅ 已完成（纯 V2 模块化重构，V1 代码已清除）；各子包单测覆盖 65%–100%，API 错误脱敏 | `go test -race` 全绿；接口不泄露内部错误 |
-| **Stage 2：链安全护栏与 RPC 抗压（原 Phase 2 + 3）** | ✅ 核心完成：`chain_id` 防混库强校验、`MAX_REORG_DEPTH` 熔断、`use_finalized_head`、`BatchCallContext` 批量拉头、退避重试 + `FilterLogs` 二分拆批、Keyset 游标分页、JSON 日志 + `/metrics`、真实 PG 集成测试（`//go:build integration`） | 仅待将 PG 集成测试 Service 接入 CI |
+| **Stage 2：链安全护栏与 RPC 抗压（原 Phase 2 + 3）** | ✅ 已完成：`chain_id` 防混库强校验、`MAX_REORG_DEPTH` 熔断、`use_finalized_head`、`BatchCallContext` 批量拉头、退避重试 + `FilterLogs` 二分拆批、Keyset 游标分页、JSON 日志 + `/metrics`、HTTP 请求日志中间件、真实 PG 集成测试与 CI Service | `go test -race` + PG 集成 + CI 全绿 |
 | **Stage 3：多链骨架重构（对应 M0 + M1）** | ✅ 已完成：`configs/{config,test,production}.yaml` 与 Fail-Fast 校验、`core/{model,ports,errors}` 零 SDK 依赖、静态 `Chain`/`Scope`/`Decoder` 注册表、嵌入式 `migrations/001_init_core.sql`（7 张核心表，纯中文表/字段注释） | 已通过 Docker + 真实 Sepolia 验收 |
 | **Stage 4：EVM 升级为多任务平台闭环（对应 M2 + M3 升级版）** | ✅ Sepolia 闭环完成：`Scheduler` 多链并发调度、`Ingestor` 单链一次采集内存扇出、4 个内置 `Scope`、`erc20_transfer@v1` + `erc721_transfer@v1` 双任务实测通过（37 块 / 9,795 ERC-20 + 51 ERC-721）、`indexer_task` 启动落表；⏳ 待补 `Native Transfer` 解码与主网验收 | 同一 Sepolia 网络双任务共用 1 次 RPC、游标独立 |
 | **Stage 5：TRON 适配（对应 M4）** | ⏳ 待开发：`internal/chains/tron/`（Nile 测试网 → Mainnet）；TRC-20 解析；Base58 大小写保留；扩展表 | Nile 数据准确入库、可重启恢复，公共 API 查询行为与 EVM 一致 |
@@ -640,7 +640,7 @@ flowchart TD
 
 - [x] **Step 1**：补齐 `config/yaml_test.go`、`evm/*_test.go`、`scope_test.go`、`registry_test.go`、`ingestor_test.go`、`scheduler_test.go`、`memory/ingest_test.go`、`api/*_test.go`、`logging_test.go`、`metrics_test.go`
 - [x] **Step 2**：API 错误脱敏（`internal error`）、严格游标校验、`/api/v1/status` 降级容错
-- [ ] **Step 3**：轻量 HTTP 请求日志中间件（`internal/api/middleware/`）
+- [x] **Step 3**：轻量 HTTP 请求日志中间件（`internal/api/middleware/logging.go` + 单测，已接入 `api.Server.WithLogger`）
 - [x] **Step 4**：启动强校验 `chain_id`（`chain_network` 表 + `VerifyNetworkIdentity` + `EnsureNetwork` + Fail-Fast）
 - [x] **Step 5**：`MAX_REORG_DEPTH` 安全阀、`ErrReorgTooDeep` 与 `parentHash` 统一回滚计数（`reorg_events`）
 - [x] **Step 6**：`use_finalized_head` 可选原生 `finalized` 标签支持
@@ -649,9 +649,9 @@ flowchart TD
 - [x] **Step 9**：Keyset 游标分页（`GET /api/v1/transfers` + `idx_transfer_*_keyset` 组合索引）
 - [x] **Step 10**：`logging.format: json` 与 `/metrics` Prometheus 文本指标
 - [x] **Step 11a**：`tests/integration/postgres_test.go` 真实 PostgreSQL 集成测试（本地已通过）
-- [ ] **Step 11b**：GitHub Actions 增加 PostgreSQL Service 与前端 `npm run build` 检查
+- [x] **Step 11b**：GitHub Actions 增加 PostgreSQL Service 与前端 `npm run build` 检查（`.github/workflows/ci.yml`）
 - [x] **Step 12**：完成 V2 多链骨架、YAML 双维度配置、`Scope`/`QueryPlanner`/`Decoder` 接口与 Registry、7 表嵌入式 SQL（纯中文注释）、多链 `Scheduler`、`indexer_task` 同步、`erc721_transfer@v1` 双任务实测、HMAC 登录鉴权与模块化 Vue 3 管理后台（`web/`）
-- [ ] **Step 13**：将 `AcquireAdvisoryLock` 接入 `main.go` 启动流程，补齐 `Native Transfer` 解码与 API `?network=` 多链切换
+- [x] **Step 13**：将 `AcquireAdvisoryLock` 接入 `main.go` 启动流程，补齐 `native_transfer@v1` 解码器（已注册），并新增 `/api/v1/chains` 与 `?network=` 多链切换
 - [ ] **Step 14**：进入 Stage 5（TRON Nile 测试网适配）
 
 ---

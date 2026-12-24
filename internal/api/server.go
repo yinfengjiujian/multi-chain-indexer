@@ -2,14 +2,24 @@ package api
 
 import (
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/api/middleware"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/ports"
 )
+
+// NetworkTarget 描述 API 层可按 ?network= 切换查询的单条链网络目标。
+// NetworkTarget identifies a chain network queryable through the API via ?network=.
+type NetworkTarget struct {
+	Network        string
+	ChainNetworkID uint64
+	Adapter        ports.ChainAdapter
+}
 
 // transferDTO 是对外 JSON 序列化的转账记录视图，金额统一用十进制字符串避免精度丢失。
 // transferDTO is the JSON response shape for a decoded transfer, encoding amounts as decimal strings.
@@ -34,25 +44,60 @@ type Server struct {
 	store          ports.QueryStore
 	adapter        ports.ChainAdapter
 	auth           *AuthManager
+	logger         *slog.Logger
 	chainNetworkID uint64
+	networks       []NetworkTarget
+	networkByKey   map[string]NetworkTarget
 	mux            *http.ServeMux
 }
 
-// NewServer 创建并注册 /healthz、/api/v1/status、/api/v1/tasks 与 /api/v1/transfers 路由。
-// NewServer creates a Server and registers /healthz, /api/v1/status, /api/v1/tasks, and /api/v1/transfers routes.
+// NewServer 创建并注册 /healthz、/api/v1/chains、/api/v1/status、/api/v1/tasks 与 /api/v1/transfers 路由。
+// NewServer creates a Server and registers health, chains, status, tasks, and transfers routes.
 func NewServer(store ports.QueryStore, adapter ports.ChainAdapter, chainNetworkID uint64) *Server {
 	s := &Server{
 		store:          store,
 		adapter:        adapter,
 		chainNetworkID: chainNetworkID,
+		networkByKey:   make(map[string]NetworkTarget),
 		mux:            http.NewServeMux(),
 	}
+	defaultName := ""
+	if adapter != nil {
+		defaultName = adapter.Network()
+	}
+	s.WithNetworks(NetworkTarget{Network: defaultName, ChainNetworkID: chainNetworkID, Adapter: adapter})
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.requireAuth(s.handleMe))
+	s.mux.HandleFunc("GET /api/v1/chains", s.requireAuth(s.handleChains))
 	s.mux.HandleFunc("GET /api/v1/status", s.requireAuth(s.handleStatus))
 	s.mux.HandleFunc("GET /api/v1/tasks", s.requireAuth(s.handleTasks))
 	s.mux.HandleFunc("GET /api/v1/transfers", s.requireAuth(s.handleTransfers))
+	return s
+}
+
+// WithNetworks 注册多条可按 ?network= 切换查询的链网络；列表第一条为默认网络。
+// WithNetworks registers multiple chain networks selectable via ?network=; the first entry is the default.
+func (s *Server) WithNetworks(targets ...NetworkTarget) *Server {
+	if len(targets) == 0 {
+		return s
+	}
+	s.networks = append([]NetworkTarget(nil), targets...)
+	s.networkByKey = make(map[string]NetworkTarget, len(targets))
+	for _, t := range targets {
+		if t.Network != "" {
+			s.networkByKey[t.Network] = t
+		}
+	}
+	s.chainNetworkID = targets[0].ChainNetworkID
+	s.adapter = targets[0].Adapter
+	return s
+}
+
+// WithLogger 启用结构化 HTTP 请求日志中间件（不记录 query 参数）。
+// WithLogger enables the structured HTTP request logging middleware (omitting query strings).
+func (s *Server) WithLogger(logger *slog.Logger) *Server {
+	s.logger = logger
 	return s
 }
 
@@ -72,9 +117,12 @@ func (s *Server) WithMetrics(h http.Handler) *Server {
 	return s
 }
 
-// Handler 返回可用于 http.Server 或 httptest 的根 Handler。
-// Handler returns the root http.Handler for use with http.Server or httptest.
+// Handler 返回可用于 http.Server 或 httptest 的根 Handler（启用日志时自动挂载中间件）。
+// Handler returns the root http.Handler, wrapping the mux with RequestLogger when configured.
 func (s *Server) Handler() http.Handler {
+	if s.logger != nil {
+		return middleware.RequestLogger(s.logger, s.mux)
+	}
 	return s.mux
 }
 
@@ -89,12 +137,58 @@ func (s *Server) NewHTTPServer(addr string, readTimeout, writeTimeout time.Durat
 	}
 	return &http.Server{
 		Addr:              addr,
-		Handler:           s.mux,
+		Handler:           s.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       readTimeout,
 		WriteTimeout:      writeTimeout,
 		IdleTimeout:       60 * time.Second,
 	}
+}
+
+// resolveNetwork 根据可选 ?network= 参数选择目标链网络；未知网络返回 ok=false。
+// resolveNetwork selects the target network from ?network=, falling back to the default entry.
+func (s *Server) resolveNetwork(r *http.Request) (NetworkTarget, bool) {
+	key := strings.TrimSpace(r.URL.Query().Get("network"))
+	if key == "" {
+		return NetworkTarget{
+			Network:        s.defaultNetworkName(),
+			ChainNetworkID: s.chainNetworkID,
+			Adapter:        s.adapter,
+		}, true
+	}
+	target, ok := s.networkByKey[key]
+	return target, ok
+}
+
+// defaultNetworkName 返回默认链网络名称。
+// defaultNetworkName returns the primary registered network name.
+func (s *Server) defaultNetworkName() string {
+	if len(s.networks) > 0 && s.networks[0].Network != "" {
+		return s.networks[0].Network
+	}
+	if s.adapter != nil {
+		return s.adapter.Network()
+	}
+	return ""
+}
+
+// handleChains 处理 GET /api/v1/chains，列出当前 API 注册的全部链网络。
+// handleChains handles GET /api/v1/chains, returning all registered chain networks.
+func (s *Server) handleChains(w http.ResponseWriter, _ *http.Request) {
+	type chainDTO struct {
+		ChainNetworkID uint64 `json:"chainNetworkId"`
+		Network        string `json:"network"`
+		IsDefault      bool   `json:"isDefault"`
+	}
+	items := make([]chainDTO, 0, len(s.networks))
+	for i, n := range s.networks {
+		items = append(items, chainDTO{
+			ChainNetworkID: n.ChainNetworkID,
+			Network:        n.Network,
+			IsDefault:      i == 0,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items)})
 }
 
 // handleHealth 处理 GET /healthz 存活检查请求。
@@ -106,21 +200,28 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 // handleStatus 处理 GET /api/v1/status，返回当前网络游标高度、哈希与可选链头延迟。
 // handleStatus handles GET /api/v1/status, returning cursor tip height/hash and optional chain-head lag.
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	target, ok := s.resolveNetwork(r)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown network"})
+		return
+	}
 	ctx := r.Context()
-	height, hash, found, err := s.store.GetNetworkCursor(ctx, s.chainNetworkID)
+	height, hash, found, err := s.store.GetNetworkCursor(ctx, target.ChainNetworkID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
 	resp := map[string]any{
-		"chainNetworkId": s.chainNetworkID,
+		"chainNetworkId": target.ChainNetworkID,
 		"synced":         found,
 		"lastBlock":      height,
 		"lastHash":       hash,
 	}
-	if s.adapter != nil {
-		resp["network"] = s.adapter.Network()
-		if latest, err := s.adapter.LatestHeight(ctx); err == nil {
+	if target.Network != "" {
+		resp["network"] = target.Network
+	}
+	if target.Adapter != nil {
+		if latest, err := target.Adapter.LatestHeight(ctx); err == nil {
 			resp["chainHead"] = latest
 			if found && latest >= height {
 				resp["lag"] = latest - height
@@ -133,7 +234,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 // handleTasks 处理 GET /api/v1/tasks，返回当前网络的任务清单、游标高度与累计 Reorg 次数。
 // handleTasks handles GET /api/v1/tasks, returning tasks alongside cursor tips and reorg counts.
 func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
-	items, err := s.store.ListTaskOverviews(r.Context(), s.chainNetworkID)
+	target, ok := s.resolveNetwork(r)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown network"})
+		return
+	}
+	items, err := s.store.ListTaskOverviews(r.Context(), target.ChainNetworkID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
@@ -150,9 +256,14 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 // handleTransfers 处理 GET /api/v1/transfers，支持 Keyset 游标分页（cursor_block / cursor_id）。
 // handleTransfers handles GET /api/v1/transfers with keyset cursor pagination (cursor_block / cursor_id).
 func (s *Server) handleTransfers(w http.ResponseWriter, r *http.Request) {
+	target, ok := s.resolveNetwork(r)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown network"})
+		return
+	}
 	q := r.URL.Query()
 	filter := model.DecodedTransferFilter{
-		ChainNetworkID: s.chainNetworkID,
+		ChainNetworkID: target.ChainNetworkID,
 		TaskKey:        strings.TrimSpace(q.Get("task_key")),
 		Address:        normalizeQueryAddr(q.Get("address")),
 		TokenAddress:   normalizeQueryAddr(q.Get("token")),
