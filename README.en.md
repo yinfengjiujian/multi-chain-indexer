@@ -17,8 +17,8 @@ An extensible **multi-chain indexing platform in Go** using **`go-ethereum` and 
   - `internal/chains/evm/{client,planner,scanner,decoder,mapper,finality}`: Error classification & backoff retries, batched headers, range bisection, `erc20_transfer@v1` & `erc721_transfer@v1` decoders, query plan merging, `finalized` head support, and reorg depth guard.
   - `internal/storage/{postgres,memory}` + `migrations/001_init_core.sql`: 7 core multi-chain tables (Chinese DB comments, `ON DELETE CASCADE`, `NUMERIC(78,0)`, keyset composite indexes, advisory lock, `EnsureNetwork` mismatch guard, and `SyncTasks`).
   - `internal/observability/{logging,metrics}`: `slog` text/json logger with URL redaction and zero-dependency Prometheus `/metrics`.
-  - `internal/api`: Stdlib `net/http` server exposing `/healthz`, `/metrics`, `/api/v1/status`, and `/api/v1/transfers` (keyset pagination).
-  - `web/`: **Vue 3 + TypeScript + Vite** console (status cards, task/address/token filters, `TOKEN`/`NFT` badges, and keyset pagination).
+  - `internal/api`: Stdlib `net/http` server exposing `/healthz`, `/metrics`, HMAC-SHA256 login (`/api/v1/auth/login`, `/api/v1/auth/me`), and protected `/api/v1/status`, `/api/v1/tasks`, `/api/v1/transfers` (keyset pagination).
+  - `web/`: Modular **Vue 3 + `vue-router` + TypeScript + `viem`** admin console (`types`/`utils`/`services`/`composables`/`router`/`layouts`/`components`/`views`; standalone `/login`, sidebar with 4 views, block chart, detail drawer, keyset paging, and MetaMask test tx).
 - **Scaffolded for Later Phases**: `internal/engine/{finality,backfill}`, `api/{handler,middleware,router}`, `webhook`, and `chains/{tron,solana}` (Phase 2/3).
 
 ---
@@ -62,7 +62,7 @@ multi-chain-indexer/
 │   ├── webhook/                 # [scaffold]
 │   └── observability/{logging,metrics}/
 ├── migrations/                  # 001_init_core.sql + embed.go
-├── web/                         # Vue 3 + TypeScript + Vite console
+├── web/                         # Modular Vue 3 + vue-router + TypeScript + viem admin console
 ├── deployments/                 # [scaffold] test / production
 ├── tests/                       # integration/ (real PG tests) & fixtures/
 └── docs/                        # Multi-chain architecture blueprint
@@ -104,8 +104,10 @@ docker compose config -q
 
 | Endpoint | Description |
 | --- | --- |
-| `GET /healthz` | Liveness check |
-| `GET /metrics` | Prometheus 0.0.4 text-format metrics |
+| `GET /healthz` | Liveness check (public) |
+| `GET /metrics` | Prometheus 0.0.4 text-format metrics (public) |
+| `POST /api/v1/auth/login` | Admin login returning HMAC-SHA256 bearer token (test default: `admin` / `admin123`) |
+| `GET /api/v1/auth/me` | Verify current bearer token and return username |
 | `GET /api/v1/status` | Network cursor tip, chain head & lag |
 | `GET /api/v1/tasks` | Task declarations, per-task cursor heights & reorg counts |
 | `GET /api/v1/transfers?task_key=&token=&address=&limit=&cursor_block=&cursor_id=` | Keyset-paginated decoded transfer history |

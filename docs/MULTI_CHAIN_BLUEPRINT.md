@@ -627,29 +627,32 @@ flowchart TD
 
 | 阶段 | 核心目标 | 完成标志（Acceptance） |
 |---|---|---|
-| **Stage 1：当前 EVM 单链稳固（原 Phase 1）** | 补齐 `chain`/`config`/`store` 单测（告别 0% 覆盖）；API 错误脱敏 + 严格地址校验 + 请求日志 | `go test -race` 全覆盖核心逻辑；接口不泄露内部错误 |
-| **Stage 2：链安全护栏与 RPC 抗压（原 Phase 2 + 3）** | `chain_id` 强校验；`MAX_REORG_DEPTH` 与精确 Reorg 计数；`USE_FINALIZED_HEAD`；`BatchCallContext` 批量拉头；RPC 指数退避重试 + `FilterLogs` 二分拆批；Keyset 游标分页；JSON 日志 + `/metrics`；真 PostgreSQL 集成测试接入 CI | Sepolia 长时间稳定跑通；断网/限流/深分叉/深分页/真库级联回滚全部有测试兜底 |
-| **Stage 3：多链骨架重构（对应 M0 + M1）** | 落地 `configs/{config,test,production}.yaml` 双维度配置与 Fail-Fast 校验；抽象 `core/model` + `core/ports`（`ChainAdapter`/`Scope`/`QueryPlanner`/`PlanMerger`/`Decoder`/`FinalityPolicy`）；建立静态 `Scope Registry` 与 `Decoder Registry`；多链嵌入式 SQL 表结构（7 张核心表，不引入外部迁移工具，不默认落盘 `raw_data`） | 同一份 Docker 镜像可加载 `test` / `production` 配置启动且库完全隔离；新接口不泄漏任何链 SDK 类型 |
-| **Stage 4：EVM 升级为多任务平台闭环（对应 M2 + M3 升级版）** | 将现有 EVM 接入新骨架，落地 `Chain Ingestor` 一次采集与内存扇出、`FullScope`/`ContractScope`/`AddressScope`/`CompositeScope` + `QueryPlanner` + `PlanMerger`、`Native Transfer` + `ERC-20` 双 Decoder；并完成 Ethereum Mainnet 配置验收 | 同一 Sepolia 网络可并行跑多个任务且互不影响、游标独立、每个块只拉 1 次 RPC；切到 Mainnet/BSC 只需配置复用 EVM 引擎 |
-| **Stage 5：TRON 适配（对应 M4）** | 新增 `internal/chains/tron/`（Nile 测试网 → Mainnet）；TRC-20 解析；TRON 地址规范化（保留 Base58/Hex 语义）；确认状态与扩展表 | Nile 数据准确入库、可重启恢复，公共 API 查询行为与 EVM 一致 |
-| **Stage 6：Solana 适配（对应 M5）** | 新增 `internal/chains/solana/`（Devnet → Mainnet）；Slot/Block/Tx/Meta 与 outer/inner instructions 保存；SPL Token 解析；`confirmed`/`finalized` 策略 | 能解析已知测试交易，保留完整 Solana 原生结构，不伪装成 EVM Logs |
-| **Stage 7：平台化与业务能力（对应 M6）** | 进程模式分离（`--mode`）+ Advisory Lock 防双写；地址监听 + Webhook 签名投递重试；Token 元信息；ERC-721 / ERC-1155 Decoder；老地址独立回填（`Backfill`）与可选 `failed_events` 死信表；API 鉴权限流与运维手册 | 创建地址监听后命中转账能可靠推送 Webhook；新增 ERC-721 不影响 ERC-20；导入老地址可通过独立回填无缝衔接实时流 |
+| **Stage 1：当前 EVM 单链稳固（原 Phase 1）** | ✅ 已完成（纯 V2 模块化重构，V1 代码已清除）；各子包单测覆盖 65%–100%，API 错误脱敏 | `go test -race` 全绿；接口不泄露内部错误 |
+| **Stage 2：链安全护栏与 RPC 抗压（原 Phase 2 + 3）** | ✅ 核心完成：`chain_id` 防混库强校验、`MAX_REORG_DEPTH` 熔断、`use_finalized_head`、`BatchCallContext` 批量拉头、退避重试 + `FilterLogs` 二分拆批、Keyset 游标分页、JSON 日志 + `/metrics`、真实 PG 集成测试（`//go:build integration`） | 仅待将 PG 集成测试 Service 接入 CI |
+| **Stage 3：多链骨架重构（对应 M0 + M1）** | ✅ 已完成：`configs/{config,test,production}.yaml` 与 Fail-Fast 校验、`core/{model,ports,errors}` 零 SDK 依赖、静态 `Chain`/`Scope`/`Decoder` 注册表、嵌入式 `migrations/001_init_core.sql`（7 张核心表，纯中文表/字段注释） | 已通过 Docker + 真实 Sepolia 验收 |
+| **Stage 4：EVM 升级为多任务平台闭环（对应 M2 + M3 升级版）** | ✅ Sepolia 闭环完成：`Scheduler` 多链并发调度、`Ingestor` 单链一次采集内存扇出、4 个内置 `Scope`、`erc20_transfer@v1` + `erc721_transfer@v1` 双任务实测通过（37 块 / 9,795 ERC-20 + 51 ERC-721）、`indexer_task` 启动落表；⏳ 待补 `Native Transfer` 解码与主网验收 | 同一 Sepolia 网络双任务共用 1 次 RPC、游标独立 |
+| **Stage 5：TRON 适配（对应 M4）** | ⏳ 待开发：`internal/chains/tron/`（Nile 测试网 → Mainnet）；TRC-20 解析；Base58 大小写保留；扩展表 | Nile 数据准确入库、可重启恢复，公共 API 查询行为与 EVM 一致 |
+| **Stage 6：Solana 适配（对应 M5）** | ⏳ 待开发：`internal/chains/solana/`（Devnet → Mainnet）；Slot/Block/Tx/Meta 与 outer/inner instructions；SPL Token 解析；`confirmed`/`finalized` 策略 | 能解析已知测试交易，保留完整 Solana 原生结构，不伪装成 EVM Logs |
+| **Stage 7：平台化与业务能力（对应 M6）** | 🚧 部分完成：✅ `--mode=all|indexer|api`、✅ `AcquireAdvisoryLock`（待接入 `main.go` 启动）、✅ `erc721_transfer@v1`、✅ HMAC 登录鉴权 + 模块化 Vue 3 管理后台（`web/`）；⏳ 待补 `watched_address` 热加载 + `Webhook`、`Backfill`、Token 元信息、ERC-1155、死信表、限流 | 创建地址监听后命中转账能可靠推送 Webhook；老地址可独立回填 |
 | **后续按需扩展（E1～E8）** | BSC/Polygon/Base 等更多 EVM 网络、ETH 原生转账完善、DEX（Uniswap）Decoder、Bitcoin（UTXO 独立适配器）、自定义 ABI 事件规则、支付风控等 | 每项独立评审、迁移、单测、测试网验证后再上线 |
 
-### Stage 1 & 2 细化进度勾选表（当前立即推进）
+### Stage 1～4 细化进度勾选表
 
-- [ ] **Step 1**：补齐 `ethclient_test.go`、`config_test.go`、`memory_test.go`
-- [ ] **Step 2**：API 错误脱敏、严格十六进制地址校验、`chainStatus` 降级提示
-- [ ] **Step 3**：轻量 HTTP 请求日志中间件
-- [ ] **Step 4**：启动强校验 `chain_id`（`chain_meta` 表 + `Store.EnsureChainID` + Fail-Fast）
-- [ ] **Step 5**：`MAX_REORG_DEPTH` 安全阀、`ErrReorgTooDeep` 与 `parentHash` 统一回滚计数
-- [ ] **Step 6**：（可选）`USE_FINALIZED_HEAD` 支持
-- [ ] **Step 7**：`BatchCallContext` 批量拉取区块头
-- [ ] **Step 8**：RPC 指数退避重试 + `FilterLogs` 自动二分拆批
-- [ ] **Step 9**：Keyset 游标分页（保留 `offset` 兼容）
-- [ ] **Step 10**：`LOG_FORMAT=json` 与 `/metrics` Prometheus 文本指标
-- [ ] **Step 11**：`postgres_test.go` 真实数据库集成测试 + GitHub Actions PostgreSQL Service
-- [ ] **Step 12**：进入 Stage 3 多链骨架重构（YAML 双维度配置、`Scope`/`QueryPlanner`/`Decoder` 接口与 Registry、新表嵌入式 SQL）
+- [x] **Step 1**：补齐 `config/yaml_test.go`、`evm/*_test.go`、`scope_test.go`、`registry_test.go`、`ingestor_test.go`、`scheduler_test.go`、`memory/ingest_test.go`、`api/*_test.go`、`logging_test.go`、`metrics_test.go`
+- [x] **Step 2**：API 错误脱敏（`internal error`）、严格游标校验、`/api/v1/status` 降级容错
+- [ ] **Step 3**：轻量 HTTP 请求日志中间件（`internal/api/middleware/`）
+- [x] **Step 4**：启动强校验 `chain_id`（`chain_network` 表 + `VerifyNetworkIdentity` + `EnsureNetwork` + Fail-Fast）
+- [x] **Step 5**：`MAX_REORG_DEPTH` 安全阀、`ErrReorgTooDeep` 与 `parentHash` 统一回滚计数（`reorg_events`）
+- [x] **Step 6**：`use_finalized_head` 可选原生 `finalized` 标签支持
+- [x] **Step 7**：`BatchCallContext` 批量拉取区块头（`evm/client/client.go`）
+- [x] **Step 8**：RPC 指数退避重试 + `FilterLogs` 自动二分拆批（`evm/client/retry.go` + `evm/scanner/scanner.go`）
+- [x] **Step 9**：Keyset 游标分页（`GET /api/v1/transfers` + `idx_transfer_*_keyset` 组合索引）
+- [x] **Step 10**：`logging.format: json` 与 `/metrics` Prometheus 文本指标
+- [x] **Step 11a**：`tests/integration/postgres_test.go` 真实 PostgreSQL 集成测试（本地已通过）
+- [ ] **Step 11b**：GitHub Actions 增加 PostgreSQL Service 与前端 `npm run build` 检查
+- [x] **Step 12**：完成 V2 多链骨架、YAML 双维度配置、`Scope`/`QueryPlanner`/`Decoder` 接口与 Registry、7 表嵌入式 SQL（纯中文注释）、多链 `Scheduler`、`indexer_task` 同步、`erc721_transfer@v1` 双任务实测、HMAC 登录鉴权与模块化 Vue 3 管理后台（`web/`）
+- [ ] **Step 13**：将 `AcquireAdvisoryLock` 接入 `main.go` 启动流程，补齐 `Native Transfer` 解码与 API `?network=` 多链切换
+- [ ] **Step 14**：进入 Stage 5（TRON Nile 测试网适配）
 
 ---
 
@@ -668,7 +671,7 @@ flowchart LR
 
 同时严格执行工程约束：
 - 所有新增/修改的顶层函数、方法、结构体、接口和关键行内注释统一使用**中文 + 英文并列**格式；保留 `//go:embed`、`# syntax=` 等构建指令不动。
-- 修改 `domain.Store` 或接口时同步更新双实现（`PostgresStore` 与 `MemoryStore`）。
+- 修改 `ports.IngestStore` 或 `ports.QueryStore` 时同步更新双实现（`IngestPostgresStore` 与 `IngestMemoryStore`）。
 - 流程或表结构有变化时，**顺手同步更新本蓝图 [MULTI_CHAIN_BLUEPRINT.md](MULTI_CHAIN_BLUEPRINT.md)**（及本地架构与数据规范文档），保证图永远不过期。
 - **Git 提交与推送永远由你本人执行**：我只改代码、跑验证、汇报摘要。
 

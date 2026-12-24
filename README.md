@@ -17,8 +17,8 @@
   - `internal/chains/evm/{client,planner,scanner,decoder,mapper,finality}`：错误分类与退避重试、JSON-RPC 批量拉头、二分拆批、`erc20_transfer@v1` & `erc721_transfer@v1` 解码、查询计划合并、`finalized` 标签与回滚深度保护。
   - `internal/storage/{postgres,memory}` + `migrations/001_init_core.sql`：7 张多链核心表（纯中文表/字段注释、`ON DELETE CASCADE`、`NUMERIC(78,0)`、Keyset 组合索引、Advisory Lock、`EnsureNetwork` 防混库强校验与 `SyncTasks` 任务落表）。
   - `internal/observability/{logging,metrics}`：`slog` text/json + URL 脱敏、零依赖 Prometheus 文本格式 `/metrics`。
-  - `internal/api`：纯标准库 `net/http` 提供 `/healthz`、`/metrics`、`/api/v1/status`、`/api/v1/transfers`（Keyset 游标分页）。
-  - `web/`：**Vue 3 + TypeScript + Vite** 控制台（状态卡片、按任务/地址/代币筛选、`TOKEN`/`NFT` 标签展示与 Keyset 游标翻页）。
+  - `internal/api`：纯标准库 `net/http` 提供 `/healthz`、`/metrics`、HMAC-SHA256 登录鉴权（`/api/v1/auth/login`、`/api/v1/auth/me`）以及受保护的 `/api/v1/status`、`/api/v1/tasks`、`/api/v1/transfers`（Keyset 游标分页）。
+  - `web/`：模块化 **Vue 3 + `vue-router` + TypeScript + `viem`** 管理后台（`types`/`utils`/`services`/`composables`/`router`/`layouts`/`components`/`views` 分层；含独立 `/login`、左侧菜单 4 视图、区块分布图、详情抽屉、Keyset 翻页与 MetaMask 测试转账）。
 - **待扩展模块（占位骨架）**：`internal/engine/{finality,backfill}`、`api/{handler,middleware,router}`、`webhook`、`chains/{tron,solana}`（Phase 2/3）。
 
 ---
@@ -62,7 +62,7 @@ multi-chain-indexer/
 │   ├── webhook/                 # [占位]
 │   └── observability/{logging,metrics}/
 ├── migrations/                  # 001_init_core.sql + embed.go
-├── web/                         # Vue 3 + TypeScript + Vite 控制台
+├── web/                         # Vue 3 + vue-router + TypeScript + viem 分层管理后台
 ├── deployments/                 # [占位] test / production
 ├── tests/                       # integration/（真实 PG 集成测试）与 fixtures/
 └── docs/                        # 多链架构总体设计蓝图
@@ -104,8 +104,10 @@ docker compose config -q
 
 | 接口 | 说明 |
 | --- | --- |
-| `GET /healthz` | 存活检查 |
-| `GET /metrics` | Prometheus 0.0.4 文本格式指标 |
+| `GET /healthz` | 存活检查（公开） |
+| `GET /metrics` | Prometheus 0.0.4 文本格式指标（公开） |
+| `POST /api/v1/auth/login` | 后台登录，返回 HMAC-SHA256 Bearer Token（测试默认 `admin` / `admin123`） |
+| `GET /api/v1/auth/me` | 校验当前 Token 并返回用户名 |
 | `GET /api/v1/status` | 当前网络游标高度、哈希、链头高度与延迟 |
 | `GET /api/v1/tasks` | 任务配置列表、各任务游标高度与累计 Reorg 回滚次数 |
 | `GET /api/v1/transfers?task_key=&token=&address=&limit=&cursor_block=&cursor_id=` | Keyset 游标分页查询解码后的转账记录 |
