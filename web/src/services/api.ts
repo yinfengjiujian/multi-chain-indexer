@@ -1,9 +1,13 @@
 import type {
+  FailedEvent,
   IndexStatus,
   LoginResponse,
   TasksResponse,
   TransferQuery,
   TransfersResponse,
+  WatchedAddress,
+  WebhookDelivery,
+  WebhookEndpoint,
 } from '@/types/indexer'
 import { authFetch, setStoredToken } from './http'
 
@@ -74,4 +78,152 @@ export async function fetchTransfers(q: TransferQuery): Promise<TransfersRespons
     throw new Error(`transfers request failed: HTTP ${res.status} ${body}`)
   }
   return res.json()
+}
+
+// parseJSONError 提取后端 JSON error 字段作为可读错误消息。
+// parseJSONError extracts a sanitized error string from JSON error responses.
+async function parseJSONError(res: Response, fallback: string): Promise<string> {
+  const data = await res.json().catch(() => ({}))
+  return data.error || `${fallback} (HTTP ${res.status})`
+}
+
+// fetchWatchedAddresses 查询监听地址列表。
+// fetchWatchedAddresses fetches GET /api/v1/watched-addresses.
+export async function fetchWatchedAddresses(): Promise<{ items: WatchedAddress[]; count: number }> {
+  const res = await authFetch('/api/v1/watched-addresses')
+  if (!res.ok) throw new Error(await parseJSONError(res, '加载监听地址失败'))
+  return res.json()
+}
+
+// createWatchedAddress 新增或更新监听地址。
+// createWatchedAddress calls POST /api/v1/watched-addresses.
+export async function createWatchedAddress(payload: {
+  address: string
+  label: string
+  enabled: boolean
+}): Promise<WatchedAddress> {
+  const res = await authFetch('/api/v1/watched-addresses', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) throw new Error(await parseJSONError(res, '保存监听地址失败'))
+  return res.json()
+}
+
+// updateWatchedAddress 更新监听地址备注或启停状态。
+// updateWatchedAddress calls PATCH /api/v1/watched-addresses/:id.
+export async function updateWatchedAddress(
+  id: number,
+  payload: { label?: string; enabled?: boolean },
+): Promise<WatchedAddress> {
+  const res = await authFetch(`/api/v1/watched-addresses/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) throw new Error(await parseJSONError(res, '更新监听地址失败'))
+  return res.json()
+}
+
+// deleteWatchedAddress 删除监听地址。
+// deleteWatchedAddress calls DELETE /api/v1/watched-addresses/:id.
+export async function deleteWatchedAddress(id: number): Promise<void> {
+  const res = await authFetch(`/api/v1/watched-addresses/${id}`, { method: 'DELETE' })
+  if (!res.ok) throw new Error(await parseJSONError(res, '删除监听地址失败'))
+}
+
+// fetchWebhooks 查询 Webhook 回调端点列表。
+// fetchWebhooks fetches GET /api/v1/webhooks.
+export async function fetchWebhooks(): Promise<{ items: WebhookEndpoint[]; count: number }> {
+  const res = await authFetch('/api/v1/webhooks')
+  if (!res.ok) throw new Error(await parseJSONError(res, '加载 Webhook 端点失败'))
+  return res.json()
+}
+
+// createWebhook 新增或更新 Webhook 端点。
+// createWebhook calls POST /api/v1/webhooks.
+export async function createWebhook(payload: {
+  name: string
+  url: string
+  secretEnvKey: string
+  events: string[]
+  enabled: boolean
+}): Promise<WebhookEndpoint> {
+  const res = await authFetch('/api/v1/webhooks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) throw new Error(await parseJSONError(res, '保存 Webhook 端点失败'))
+  return res.json()
+}
+
+// updateWebhook 更新 Webhook 端点启停或配置。
+// updateWebhook calls PATCH /api/v1/webhooks/:id.
+export async function updateWebhook(
+  id: number,
+  payload: { url?: string; secretEnvKey?: string; events?: string[]; enabled?: boolean },
+): Promise<WebhookEndpoint> {
+  const res = await authFetch(`/api/v1/webhooks/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) throw new Error(await parseJSONError(res, '更新 Webhook 端点失败'))
+  return res.json()
+}
+
+// deleteWebhook 删除 Webhook 端点。
+// deleteWebhook calls DELETE /api/v1/webhooks/:id.
+export async function deleteWebhook(id: number): Promise<void> {
+  const res = await authFetch(`/api/v1/webhooks/${id}`, { method: 'DELETE' })
+  if (!res.ok) throw new Error(await parseJSONError(res, '删除 Webhook 端点失败'))
+}
+
+// fetchWebhookDeliveries 查询 Webhook 投递审计记录。
+// fetchWebhookDeliveries fetches GET /api/v1/webhook-deliveries.
+export async function fetchWebhookDeliveries(
+  status = '',
+  limit = 50,
+): Promise<{ items: WebhookDelivery[]; count: number }> {
+  const params = new URLSearchParams({ limit: String(limit) })
+  if (status) params.set('status', status)
+  const res = await authFetch(`/api/v1/webhook-deliveries?${params.toString()}`)
+  if (!res.ok) throw new Error(await parseJSONError(res, '加载投递日志失败'))
+  return res.json()
+}
+
+// retryWebhookDelivery 重置指定投递记录为 pending 以触发重试。
+// retryWebhookDelivery calls POST /api/v1/webhook-deliveries/:id/retry.
+export async function retryWebhookDelivery(id: number): Promise<void> {
+  const res = await authFetch(`/api/v1/webhook-deliveries/${id}/retry`, { method: 'POST' })
+  if (!res.ok) throw new Error(await parseJSONError(res, '重试投递失败'))
+}
+
+// fetchFailedEvents 查询死信队列记录。
+// fetchFailedEvents fetches GET /api/v1/failed-events.
+export async function fetchFailedEvents(
+  status = '',
+  limit = 50,
+): Promise<{ items: FailedEvent[]; count: number }> {
+  const params = new URLSearchParams({ limit: String(limit) })
+  if (status) params.set('status', status)
+  const res = await authFetch(`/api/v1/failed-events?${params.toString()}`)
+  if (!res.ok) throw new Error(await parseJSONError(res, '加载死信队列失败'))
+  return res.json()
+}
+
+// updateFailedEventStatus 更新死信记录状态（open / ignored / replayed）。
+// updateFailedEventStatus calls POST /api/v1/failed-events/:id/status.
+export async function updateFailedEventStatus(
+  id: number,
+  status: 'open' | 'ignored' | 'replayed',
+): Promise<void> {
+  const res = await authFetch(`/api/v1/failed-events/${id}/status`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status }),
+  })
+  if (!res.ok) throw new Error(await parseJSONError(res, '更新死信状态失败'))
 }

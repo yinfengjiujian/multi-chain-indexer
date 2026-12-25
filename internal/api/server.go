@@ -44,6 +44,7 @@ type transferDTO struct {
 // Server provides the multi-chain query, status, and metrics HTTP API using only stdlib net/http.
 type Server struct {
 	store          ports.QueryStore
+	admin          ports.AdminStore
 	adapter        ports.ChainAdapter
 	auth           *AuthManager
 	logger         *slog.Logger
@@ -67,6 +68,11 @@ func NewServer(store ports.QueryStore, adapter ports.ChainAdapter, chainNetworkI
 	if adapter != nil {
 		defaultName = adapter.Network()
 	}
+	// 若传入的 store 同时实现 ports.AdminStore，自动启用管理后台 CRUD 路由。
+	// Automatically wire AdminStore when the backing store implements ports.AdminStore.
+	if admin, ok := store.(ports.AdminStore); ok {
+		s.admin = admin
+	}
 	s.WithNetworks(NetworkTarget{Network: defaultName, ChainNetworkID: chainNetworkID, Adapter: adapter})
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
@@ -75,6 +81,7 @@ func NewServer(store ports.QueryStore, adapter ports.ChainAdapter, chainNetworkI
 	s.mux.HandleFunc("GET /api/v1/status", s.requireAuth(s.handleStatus))
 	s.mux.HandleFunc("GET /api/v1/tasks", s.requireAuth(s.handleTasks))
 	s.mux.HandleFunc("GET /api/v1/transfers", s.requireAuth(s.handleTransfers))
+	s.registerAdminRoutes()
 	return s
 }
 

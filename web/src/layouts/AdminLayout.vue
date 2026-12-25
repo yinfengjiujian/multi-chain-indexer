@@ -15,6 +15,9 @@ const navItems = [
   { to: '/overview', label: '系统概览', icon: '📊' },
   { to: '/transfers', label: '转账流水', icon: '🔁' },
   { to: '/tasks', label: '任务与游标', icon: '🧩' },
+  { to: '/watched-addresses', label: '监听地址', icon: '👁' },
+  { to: '/webhooks', label: 'Webhook 管理', icon: '🔔' },
+  { to: '/dlq', label: '死信队列', icon: '🧯' },
   { to: '/wallet', label: '钱包演示', icon: '🦊' },
 ]
 

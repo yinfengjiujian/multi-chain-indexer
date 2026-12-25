@@ -26,4 +26,8 @@ var (
 	// ErrLockHeld 表示相同任务或游标的分布式锁已被其他实例持有，防止多实例双写。
 	// ErrLockHeld indicates another instance already holds the lock for the same cursor, preventing duplicate writers.
 	ErrLockHeld = errors.New("lock already held by another instance")
+
+	// ErrNotFound 表示请求的资源记录不存在或不属于当前链网络。
+	// ErrNotFound indicates the requested record does not exist or belongs to another network.
+	ErrNotFound = errors.New("resource not found")
 )

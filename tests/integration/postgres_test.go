@@ -263,4 +263,58 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 	if err := cleanupPool.QueryRow(ctx, `SELECT COUNT(*) FROM failed_events WHERE chain_network_id = $1`, int64(netID)).Scan(&dlqCount); err != nil || dlqCount != 1 {
 		t.Fatalf("expected 1 failed_events row, got %d err=%v", dlqCount, err)
 	}
+
+	// 9. 验证 ports.AdminStore 全部 CRUD SQL（监听地址、Webhook 端点/投递重试与死信状态流转）。
+	// 9. Verify ports.AdminStore CRUD SQL against real PostgreSQL.
+	waCreated, err := st.CreateWatchedAddress(ctx, netID, "0xAdMiN", "ops", true)
+	if err != nil || waCreated.Address != "0xadmin" {
+		t.Fatalf("CreateWatchedAddress failed: %+v err=%v", waCreated, err)
+	}
+	newLabel := "ops-paused"
+	newDisabled := false
+	waUpdated, err := st.UpdateWatchedAddress(ctx, netID, waCreated.ID, &newLabel, &newDisabled)
+	if err != nil || waUpdated.Label != "ops-paused" || waUpdated.Enabled {
+		t.Fatalf("UpdateWatchedAddress failed: %+v err=%v", waUpdated, err)
+	}
+	waList, err := st.ListWatchedAddresses(ctx, netID)
+	if err != nil || len(waList) < 1 {
+		t.Fatalf("ListWatchedAddresses failed: len=%d err=%v", len(waList), err)
+	}
+	if err := st.DeleteWatchedAddress(ctx, netID, waCreated.ID); err != nil {
+		t.Fatalf("DeleteWatchedAddress failed: %v", err)
+	}
+
+	epCreated, err := st.CreateWebhookEndpoint(ctx, model.WebhookEndpoint{
+		ChainNetworkID: netID, Name: "admin-ep", URL: "https://example.invalid/admin",
+		SecretEnvKey: "ADMIN_WH_SECRET", Events: []string{"transfer"}, Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateWebhookEndpoint failed: %v", err)
+	}
+	epList, err := st.ListWebhookEndpoints(ctx, netID)
+	if err != nil || len(epList) < 1 {
+		t.Fatalf("ListWebhookEndpoints failed: len=%d err=%v", len(epList), err)
+	}
+	newURL := "https://example.invalid/admin-v2"
+	if _, err := st.UpdateWebhookEndpoint(ctx, netID, epCreated.ID, &newURL, nil, nil, &newDisabled); err != nil {
+		t.Fatalf("UpdateWebhookEndpoint failed: %v", err)
+	}
+	delList, err := st.ListWebhookDeliveries(ctx, netID, "delivered", 10)
+	if err != nil || len(delList) != 1 {
+		t.Fatalf("ListWebhookDeliveries failed: len=%d err=%v", len(delList), err)
+	}
+	if err := st.RetryWebhookDelivery(ctx, netID, delList[0].ID); err != nil {
+		t.Fatalf("RetryWebhookDelivery failed: %v", err)
+	}
+	if err := st.DeleteWebhookEndpoint(ctx, netID, epCreated.ID); err != nil {
+		t.Fatalf("DeleteWebhookEndpoint failed: %v", err)
+	}
+
+	dlqList, err := st.ListFailedEvents(ctx, netID, "open", 10)
+	if err != nil || len(dlqList) != 1 {
+		t.Fatalf("ListFailedEvents failed: len=%d err=%v", len(dlqList), err)
+	}
+	if err := st.UpdateFailedEventStatus(ctx, netID, dlqList[0].ID, "ignored"); err != nil {
+		t.Fatalf("UpdateFailedEventStatus failed: %v", err)
+	}
 }

@@ -1,11 +1,14 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { ensureAuthInitialized, useAuth } from '@/composables/useAuth'
 import AdminLayout from '@/layouts/AdminLayout.vue'
+import FailedEventsView from '@/views/FailedEventsView.vue'
 import LoginView from '@/views/LoginView.vue'
 import OverviewView from '@/views/OverviewView.vue'
 import TasksView from '@/views/TasksView.vue'
 import TransfersView from '@/views/TransfersView.vue'
 import WalletView from '@/views/WalletView.vue'
+import WatchedAddressesView from '@/views/WatchedAddressesView.vue'
+import WebhooksView from '@/views/WebhooksView.vue'
 
 // 路由表：/login 独立渲染，其余视图挂载在 AdminLayout（左侧菜单 + 顶部栏）内。
 // Routes: standalone /login plus nested admin views rendered inside AdminLayout.
@@ -41,6 +44,24 @@ const router = createRouter({
           name: 'tasks',
           component: TasksView,
           meta: { title: '任务与游标' },
+        },
+        {
+          path: 'watched-addresses',
+          name: 'watched-addresses',
+          component: WatchedAddressesView,
+          meta: { title: '监听地址' },
+        },
+        {
+          path: 'webhooks',
+          name: 'webhooks',
+          component: WebhooksView,
+          meta: { title: 'Webhook 管理' },
+        },
+        {
+          path: 'dlq',
+          name: 'dlq',
+          component: FailedEventsView,
+          meta: { title: '死信队列' },
         },
         {
           path: 'wallet',

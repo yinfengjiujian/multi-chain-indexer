@@ -58,6 +58,12 @@ type IngestMemoryStore struct {
 	tokens       map[string]model.TokenMeta
 	transfers    map[ingestTransferKey]model.StoredTransfer
 	transferRows []model.StoredTransfer
+
+	nextAdminID int64
+	watched     []model.WatchedAddress
+	endpoints   []model.WebhookEndpoint
+	deliveries  []model.WebhookDelivery
+	failedEvts  []model.FailedEvent
 }
 
 // networkMeta 存储已注册网络身份，用于 EnsureNetwork 防混库校验。
@@ -80,6 +86,7 @@ func NewIngestMemoryStore() *IngestMemoryStore {
 		taskCursors: make(map[string]networkCursor),
 		tokens:      make(map[string]model.TokenMeta),
 		transfers:   make(map[ingestTransferKey]model.StoredTransfer),
+		nextAdminID: 1,
 	}
 }
 

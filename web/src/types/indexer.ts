@@ -82,3 +82,68 @@ export interface TransferQuery {
   limit: number
   cursor?: KeysetCursor | null
 }
+
+// WatchedAddress 对应后端 /api/v1/watched-addresses 的单条监听地址。
+// WatchedAddress mirrors a watched_address entry returned by the admin API.
+export interface WatchedAddress {
+  id: number
+  chainNetworkId: number
+  address: string
+  label: string
+  enabled: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+// WebhookEndpoint 对应后端 /api/v1/webhooks 的回调端点配置（仅含密钥环境变量名）。
+// WebhookEndpoint mirrors a webhook_endpoint entry storing only secretEnvKey.
+export interface WebhookEndpoint {
+  id: number
+  chainNetworkId: number
+  name: string
+  url: string
+  secretEnvKey: string
+  events: string[]
+  enabled: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+// WebhookDelivery 对应后端 /api/v1/webhook-deliveries 的投递审计记录。
+// WebhookDelivery mirrors a webhook_delivery audit record.
+export interface WebhookDelivery {
+  id: number
+  endpointId: number
+  endpointName: string
+  endpointUrl: string
+  chainNetworkId: number
+  taskKey: string
+  eventId: string
+  payload: string
+  status: string
+  attemptCount: number
+  lastHttpStatus: number
+  lastError: string
+  nextRetryAt?: string
+  createdAt: string
+  updatedAt: string
+}
+
+// FailedEvent 对应后端 /api/v1/failed-events 的死信记录。
+// FailedEvent mirrors a failed_events dead-letter queue record.
+export interface FailedEvent {
+  id: number
+  chainNetworkId: number
+  taskKey: string
+  blockNumber: number
+  txHash: string
+  eventIndex: string
+  decoderName: string
+  decoderVersion: string
+  errorMessage: string
+  rawPayload: string
+  status: string
+  retryCount: number
+  createdAt: string
+  updatedAt: string
+}
