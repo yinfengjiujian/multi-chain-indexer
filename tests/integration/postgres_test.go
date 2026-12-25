@@ -207,4 +207,60 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 			t.Fatalf("expected platform table %s to exist, exists=%v err=%v", tbl, exists, err)
 		}
 	}
+
+	// 8. 验证平台表读写：监听地址增量游标、Webhook 投递状态流转与 DLQ 死信写入。
+	// 8. Verify platform table helpers: watched_address cursor reload, webhook delivery queue, and DLQ writes.
+	defer func() {
+		_, _ = cleanupPool.Exec(ctx, `DELETE FROM failed_events WHERE chain_network_id = $1`, int64(netID))
+		_, _ = cleanupPool.Exec(ctx, `DELETE FROM webhook_endpoint WHERE chain_network_id = $1`, int64(netID))
+		_, _ = cleanupPool.Exec(ctx, `DELETE FROM watched_address WHERE chain_network_id = $1`, int64(netID))
+	}()
+	if _, err := cleanupPool.Exec(ctx,
+		`INSERT INTO watched_address (chain_network_id, address, label, is_enabled) VALUES ($1, '0xwatch1', 'vip', TRUE)`,
+		int64(netID),
+	); err != nil {
+		t.Fatalf("insert watched_address failed: %v", err)
+	}
+	waRows, err := st.ListWatchedAddressUpdatesSince(ctx, netID, 0, 10)
+	if err != nil || len(waRows) != 1 || waRows[0].Address != "0xwatch1" || !waRows[0].Enabled {
+		t.Fatalf("unexpected watched address updates: %+v err=%v", waRows, err)
+	}
+
+	var epID, delID int64
+	if err := cleanupPool.QueryRow(ctx,
+		`INSERT INTO webhook_endpoint (chain_network_id, name, url, secret_env_key, is_enabled)
+		 VALUES ($1, 'it-ep', 'https://example.invalid/hook', 'IT_WH_SECRET', TRUE) RETURNING id`,
+		int64(netID),
+	).Scan(&epID); err != nil {
+		t.Fatalf("insert webhook_endpoint failed: %v", err)
+	}
+	if err := cleanupPool.QueryRow(ctx,
+		`INSERT INTO webhook_delivery (endpoint_id, chain_network_id, task_key, event_id, payload, status)
+		 VALUES ($1, $2, 'it_erc20', 'evt-it-1', '{"ok":true}'::jsonb, 'pending') RETURNING id`,
+		epID, int64(netID),
+	).Scan(&delID); err != nil {
+		t.Fatalf("insert webhook_delivery failed: %v", err)
+	}
+	due, err := st.ListDueWebhookDeliveries(ctx, netID, 10)
+	if err != nil || len(due) != 1 || due[0].ID != delID || due[0].SecretEnvKey != "IT_WH_SECRET" {
+		t.Fatalf("unexpected due webhook deliveries: %+v err=%v", due, err)
+	}
+	if err := st.UpdateWebhookDeliveryResult(ctx, delID, "delivered", 1, 200, "", nil); err != nil {
+		t.Fatalf("UpdateWebhookDeliveryResult failed: %v", err)
+	}
+	dueAfter, err := st.ListDueWebhookDeliveries(ctx, netID, 10)
+	if err != nil || len(dueAfter) != 0 {
+		t.Fatalf("expected 0 due deliveries after mark delivered, got %+v err=%v", dueAfter, err)
+	}
+
+	if err := st.RecordFailedEvent(ctx, postgres.FailedEventRecord{
+		ChainNetworkID: netID, TaskKey: "it_erc20", BlockNumber: 100, TxHash: "0xbadtx", EventIndex: "0",
+		DecoderName: "erc20_transfer", DecoderVersion: "v1", ErrorMessage: "bad log", RawPayload: map[string]any{"k": "v"},
+	}); err != nil {
+		t.Fatalf("RecordFailedEvent failed: %v", err)
+	}
+	var dlqCount int
+	if err := cleanupPool.QueryRow(ctx, `SELECT COUNT(*) FROM failed_events WHERE chain_network_id = $1`, int64(netID)).Scan(&dlqCount); err != nil || dlqCount != 1 {
+		t.Fatalf("expected 1 failed_events row, got %d err=%v", dlqCount, err)
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -18,15 +19,18 @@ import (
 	evmfinality "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/finality"
 	evmplanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/planner"
 	evmscanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/scanner"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/tokenmeta"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/config"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/ports"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/runner"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/scheduler"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/scope"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/observability/logging"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/observability/metrics"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/storage/memory"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/storage/postgres"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/webhook"
 )
 
 // networkStore 组合启动期网络注册、任务落表与采集读写所需能力，统一兼容 PG 与内存实现。
@@ -34,9 +38,66 @@ import (
 type networkStore interface {
 	ports.IngestStore
 	ports.QueryStore
+	tokenmeta.TokenMetaStore
 	EnsureNetwork(ctx context.Context, ident model.NetworkIdentity) (uint64, error)
 	SyncTasks(ctx context.Context, chainNetworkID uint64, tasks []model.TaskSpec) error
 	Close() error
+}
+
+// pgAddressLoader 将 IngestPostgresStore.ListWatchedAddressUpdatesSince 适配为 scope.AddressLoader 接口。
+// pgAddressLoader adapts PostgreSQL watched_address reads to scope.AddressLoader without coupling layers.
+type pgAddressLoader struct {
+	store          *postgres.IngestPostgresStore
+	chainNetworkID uint64
+}
+
+// LoadAddressUpdatesSince 读取指定网络 id > afterID 的监听地址变更记录。
+// LoadAddressUpdatesSince fetches watched address updates past afterID for the bound network.
+func (l pgAddressLoader) LoadAddressUpdatesSince(ctx context.Context, afterID uint64, limit int) ([]scope.AddressUpdate, error) {
+	rows, err := l.store.ListWatchedAddressUpdatesSince(ctx, l.chainNetworkID, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]scope.AddressUpdate, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, scope.AddressUpdate{ID: r.ID, Address: r.Address, Enabled: r.Enabled})
+	}
+	return out, nil
+}
+
+// pgDeliveryStore 将 IngestPostgresStore 的 Webhook 队列表操作适配为 webhook.DeliveryStore。
+// pgDeliveryStore adapts PostgreSQL webhook_delivery persistence to webhook.DeliveryStore.
+type pgDeliveryStore struct {
+	store *postgres.IngestPostgresStore
+}
+
+// ListDueDeliveries 读取到期 Webhook 任务并转换为 webhook.DueDelivery。
+// ListDueDeliveries loads due webhook rows and converts them into webhook.DueDelivery values.
+func (s pgDeliveryStore) ListDueDeliveries(ctx context.Context, chainNetworkID uint64, limit int) ([]webhook.DueDelivery, error) {
+	rows, err := s.store.ListDueWebhookDeliveries(ctx, chainNetworkID, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]webhook.DueDelivery, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, webhook.DueDelivery{
+			ID:           r.ID,
+			EndpointURL:  r.EndpointURL,
+			SecretEnvKey: r.SecretEnvKey,
+			EventID:      r.EventID,
+			Payload:      r.Payload,
+			AttemptCount: r.AttemptCount,
+		})
+	}
+	return out, nil
+}
+
+// MarkDeliveryResult 将投递结果持久化回 webhook_delivery 表。
+// MarkDeliveryResult persists a webhook delivery attempt outcome back to PostgreSQL.
+func (s pgDeliveryStore) MarkDeliveryResult(ctx context.Context, id int64, outcome webhook.DeliveryOutcome) error {
+	return s.store.UpdateWebhookDeliveryResult(
+		ctx, id, outcome.Status, outcome.AttemptCount, outcome.HTTPStatus, outcome.LastError, outcome.NextRetryAt,
+	)
 }
 
 // main 解析运行模式与分层 YAML 配置路径，装配并启动多链索引服务。
@@ -142,6 +203,7 @@ func run(ctx context.Context, stop context.CancelFunc, mode app.Mode, basePath, 
 	// 7. For each enabled chain, dial RPC, verify identity, sync indexer_task rows, and build a Worker.
 	var (
 		workers        []scheduler.Worker
+		bgJobs         []func(context.Context)
 		netTargets     []api.NetworkTarget
 		primaryAdapter ports.ChainAdapter
 		primaryNetID   uint64
@@ -254,6 +316,61 @@ func run(ctx context.Context, stop context.CancelFunc, mode app.Mode, basePath, 
 				met.AddCounter("indexer_sync_errors_total", 1)
 			},
 		})
+
+		// 注册后台辅助协程（仅在 indexer / all 模式下启动，使用定时器 + context 优雅退出）。
+		// Register background helper workers (started in indexer/all mode using timer + context).
+		if mode == app.ModeAll || mode == app.ModeIndexer {
+			// 1) 代币元数据自动补全 Worker（同时初始化 NATIVE 哨兵为 ETH / 18）。
+			// 1) Token metadata enrichment worker (also seeds NATIVE sentinel row).
+			tmResolver := tokenmeta.NewResolver(target.RPCURL, tokenmeta.Options{
+				Timeout: target.RPCTimeout,
+			})
+			tmWorker := tokenmeta.NewWorker(tmResolver, st, tokenmeta.WorkerOptions{
+				ChainNetworkID: netID,
+				Interval:       30 * time.Second,
+				BatchSize:      20,
+				Logger:         logger,
+				OnUpdated: func(n uint64) {
+					met.AddCounter("indexer_tokens_enriched_total", n)
+				},
+			})
+			bgJobs = append(bgJobs, func(jobCtx context.Context) {
+				_ = tmWorker.Run(jobCtx)
+			})
+
+			// 2) 若启用了 PostgreSQL，则挂载 watched_address 增量热加载器与 Webhook 投递 Worker。
+			// 2) With PostgreSQL enabled, attach watched_address reloaders and the persistent webhook worker.
+			if pgStore != nil {
+				for _, tb := range tasks {
+					for _, addrScope := range scope.ExtractAddressScopes(tb.Scope) {
+						reloader, err := scope.NewAddressReloader(addrScope, pgAddressLoader{
+							store:          pgStore,
+							chainNetworkID: netID,
+						}, 500)
+						if err != nil {
+							return err
+						}
+						taskKey := tb.TaskKey
+						bgJobs = append(bgJobs, func(jobCtx context.Context) {
+							runAddressReloader(jobCtx, logger, target.Key, taskKey, reloader, 10*time.Second)
+						})
+					}
+				}
+				whWorker := webhook.NewWorker(nil, pgDeliveryStore{store: pgStore}, webhook.WorkerOptions{
+					ChainNetworkID: netID,
+					Interval:       5 * time.Second,
+					BatchSize:      20,
+					Logger:         logger,
+					OnDelivered: func(n uint64) {
+						met.AddCounter("indexer_webhooks_delivered_total", n)
+					},
+				})
+				bgJobs = append(bgJobs, func(jobCtx context.Context) {
+					_ = whWorker.Run(jobCtx)
+				})
+			}
+		}
+
 		logger.Info("chain worker ready", "network", target.Key, "networkID", netID, "chainID", ident.NativeChainID, "enabledTasks", len(tasks))
 	}
 
@@ -300,17 +417,26 @@ func run(ctx context.Context, stop context.CancelFunc, mode app.Mode, basePath, 
 		}()
 	}
 
-	// 9. 在 all 或 indexer 模式下通过 Scheduler 并发运行所有链的 Worker；纯 api 模式等待退出信号。
-	// 9. Run all chain workers concurrently via Scheduler in all/indexer mode; block in api-only mode.
+	// 9. 在 all 或 indexer 模式下启动后台辅助 Worker 与 Scheduler；纯 api 模式等待退出信号。
+	// 9. Start background helper jobs and Scheduler in all/indexer mode; block in api-only mode.
+	var bgWG sync.WaitGroup
 	if mode == app.ModeAll || mode == app.ModeIndexer {
 		if len(workers) == 0 {
 			return errors.New("no runnable chain workers configured (enable at least one task)")
+		}
+		for _, job := range bgJobs {
+			bgWG.Add(1)
+			go func(fn func(context.Context)) {
+				defer bgWG.Done()
+				fn(ctx)
+			}(job)
 		}
 		sched, err := scheduler.New(logger, workers...)
 		if err != nil {
 			return err
 		}
 		_ = sched.Run(ctx)
+		bgWG.Wait()
 	} else {
 		<-ctx.Done()
 	}
@@ -341,6 +467,28 @@ func toTaskSpecs(tasks []config.TaskConfig) []model.TaskSpec {
 		})
 	}
 	return out
+}
+
+// runAddressReloader 按固定间隔执行 AddressScope 增量热加载，直到 ctx 取消。
+// runAddressReloader periodically syncs watched_address changes into an AddressScope until ctx is canceled.
+func runAddressReloader(ctx context.Context, logger *slog.Logger, network, taskKey string, reloader *scope.AddressReloader, interval time.Duration) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if n, err := reloader.SyncOnce(ctx); err != nil && ctx.Err() == nil {
+			logger.Warn("watched address reload failed", "network", network, "taskKey", taskKey, "err", err)
+		} else if n > 0 {
+			logger.Info("reloaded watched addresses", "network", network, "taskKey", taskKey, "count", n, "lastID", reloader.LastID())
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 // networkLockKey 将网络标识稳定映射为 PostgreSQL Advisory Lock 所需的 int64 键值。

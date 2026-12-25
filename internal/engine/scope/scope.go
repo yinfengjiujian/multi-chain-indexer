@@ -392,3 +392,20 @@ func (s *CompositeScope) Match(ctx context.Context, event *model.RawEvent) (bool
 func bytesTrimSpace(b []byte) []byte {
 	return []byte(strings.TrimSpace(string(b)))
 }
+
+// ExtractAddressScopes 递归提取 Scope（含 CompositeScope 子节点）中的全部 AddressScope 实例，供热加载器挂载。
+// ExtractAddressScopes recursively collects all AddressScope instances (including nested composite children) for hot reload.
+func ExtractAddressScopes(s ports.Scope) []*AddressScope {
+	switch v := s.(type) {
+	case *AddressScope:
+		return []*AddressScope{v}
+	case *CompositeScope:
+		var out []*AddressScope
+		for _, child := range v.children {
+			out = append(out, ExtractAddressScopes(child)...)
+		}
+		return out
+	default:
+		return nil
+	}
+}

@@ -108,7 +108,9 @@ func (f *fakeNativeReader) FilterLogs(ctx context.Context, q ethereum.FilterQuer
 func (f *fakeNativeReader) BatchNativeTxEvents(_ context.Context, fromHeight, toHeight uint64) ([]model.RawEvent, error) {
 	f.nativeCalls = append(f.nativeCalls, [2]uint64{fromHeight, toHeight})
 	return []model.RawEvent{{
-		ChainNetworkID: 9,
+		// 故意留空 ChainNetworkID=0，验证 EVMScanner 会正确回填 s.opts.ChainNetworkID。
+		// Deliberately leave ChainNetworkID=0 to verify EVMScanner stamps s.opts.ChainNetworkID.
+		ChainNetworkID: 0,
 		ChainType:      model.ChainTypeEVM,
 		BlockHeight:    fromHeight,
 		TxHash:         "0xnative",
@@ -137,6 +139,9 @@ func TestEVMScannerNativeOnDemand(t *testing.T) {
 	}
 	if nr.logCalls != 0 || len(nr.nativeCalls) != 2 || len(events) != 2 {
 		t.Fatalf("unexpected native-only calls: logCalls=%d nativeCalls=%+v events=%d", nr.logCalls, nr.nativeCalls, len(events))
+	}
+	if events[0].ChainNetworkID != 9 || events[1].ChainNetworkID != 9 {
+		t.Fatalf("expected Scanner to stamp ChainNetworkID=9 onto native events, got %+v", events)
 	}
 
 	// 2) 原生 + ERC-20 混合计划：应同时调用 BatchNativeTxEvents 与 FilterLogs。

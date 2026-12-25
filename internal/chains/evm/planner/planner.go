@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/decoder"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/ports"
 )
@@ -83,9 +84,13 @@ func (p *EVMPlanner) Merge(plans []model.QueryPlan) (model.QueryPlan, error) {
 
 	// 用零字节 struct{} 集合收集所有任务需要的合约地址与 Topic 并集。
 	// Collect deduplicated unions of contract addresses and topics using zero-byte sets.
+	// 关键细节：仅原生 ETH 转账任务（evm:native_transfer）的 FullScan 不得擦除日志任务的合约白名单。
+	// Key nuance: a native-only plan's FullScan must NOT wipe out contract filters on log-based tasks.
 	contractSet := make(map[string]struct{})
 	topicSet := make(map[string]struct{})
 	hasUnrestrictedTopics := false
+	hasLogPlan := false
+	logFullScan := false
 
 	for _, pl := range plans {
 		// 高度区间取覆盖所有任务的最宽范围 [min(from), max(to)]。
@@ -96,20 +101,23 @@ func (p *EVMPlanner) Merge(plans []model.QueryPlan) (model.QueryPlan, error) {
 		if pl.ToHeight > merged.ToHeight {
 			merged.ToHeight = pl.ToHeight
 		}
-		// 只要有任一任务需要全扫，整个合并计划就标记 FullScan=true。
-		// If any task requests a full scan, mark the merged plan FullScan=true.
-		if pl.FullScan {
-			merged.FullScan = true
-		} else {
-			for _, c := range pl.Contracts {
-				if norm := strings.ToLower(strings.TrimSpace(c)); norm != "" {
-					contractSet[norm] = struct{}{}
+
+		isNativeOnly := isNativeOnlyPlan(pl)
+		if !isNativeOnly {
+			hasLogPlan = true
+			if pl.FullScan {
+				logFullScan = true
+			} else {
+				for _, c := range pl.Contracts {
+					if norm := strings.ToLower(strings.TrimSpace(c)); norm != "" {
+						contractSet[norm] = struct{}{}
+					}
 				}
 			}
 		}
 
-		// 若任一任务未限定 Topic，合并结果也不能限定 Topic，否则会漏掉事件。
-		// If any task leaves topics unrestricted, omit topic filtering on the union plan.
+		// 若任一日志任务未限定 Topic，合并结果也不能限定 Topic，否则会漏掉事件。
+		// If any log task leaves topics unrestricted, omit topic filtering on the union plan.
 		if len(pl.TopicsOrTypes) == 0 {
 			hasUnrestrictedTopics = true
 		} else {
@@ -121,17 +129,33 @@ func (p *EVMPlanner) Merge(plans []model.QueryPlan) (model.QueryPlan, error) {
 		}
 	}
 
-	// 只要任一任务需要全量扫描，合并计划就不得附加合约过滤条件。
-	// If any task requires a full scan, the union plan must omit contract filters.
-	if merged.FullScan {
+	// 若没有日志任务或任一日志任务需要全量扫描，合并计划标记 FullScan=true 并清空合约过滤。
+	// Mark FullScan=true when there are no log plans or any log plan requires full log scanning.
+	if !hasLogPlan || logFullScan {
+		merged.FullScan = true
 		merged.Contracts = nil
 	} else {
+		merged.FullScan = false
 		merged.Contracts = sortedKeys(contractSet)
 	}
 	if !hasUnrestrictedTopics {
 		merged.TopicsOrTypes = sortedKeys(topicSet)
 	}
 	return merged, nil
+}
+
+// isNativeOnlyPlan 判断查询计划是否仅请求原生 ETH 转账（不涉及 receipt logs 查询）。
+// isNativeOnlyPlan reports whether a QueryPlan only requests native coin transfers (no receipt logs).
+func isNativeOnlyPlan(pl model.QueryPlan) bool {
+	if len(pl.TopicsOrTypes) == 0 {
+		return false
+	}
+	for _, t := range pl.TopicsOrTypes {
+		if strings.ToLower(strings.TrimSpace(t)) != decoder.TopicNativeTransfer {
+			return false
+		}
+	}
+	return true
 }
 
 // buildCompositePlan 针对 AND/OR 组合 Scope 推导可安全下推的合约过滤条件。

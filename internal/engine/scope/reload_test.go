@@ -72,4 +72,15 @@ func TestAddressReloaderIncremental(t *testing.T) {
 	if n, err := reloader.SyncOnce(ctx); err != nil || n != 0 {
 		t.Fatalf("expected 0 updates on idle sync, got n=%d err=%v", n, err)
 	}
+
+	// 验证 ExtractAddressScopes 能穿透 CompositeScope 找到内嵌 AddressScope。
+	// Verify ExtractAddressScopes finds nested AddressScope instances inside CompositeScope.
+	comp, err := NewCompositeScope(OpAND, NewContractScope([]string{"0x1"}), sc)
+	if err != nil {
+		t.Fatalf("NewCompositeScope failed: %v", err)
+	}
+	found := ExtractAddressScopes(comp)
+	if len(found) != 1 || found[0] != sc {
+		t.Fatalf("expected nested AddressScope to be extracted, got %+v", found)
+	}
 }

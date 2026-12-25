@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/decoder"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/scope"
 )
@@ -80,5 +81,24 @@ func TestEVMPlannerBuildAndMerge(t *testing.T) {
 	}
 	if _, err := p.Merge(nil); err == nil {
 		t.Fatal("expected error for empty merge slice")
+	}
+
+	// 仅原生 ETH 任务的 FullScan 不得擦除日志合约任务的 Contracts 过滤条件。
+	// A full-scan native-only plan must NOT strip contract filters from log-based tasks.
+	nativeFull := model.QueryPlan{
+		FromHeight:    100,
+		ToHeight:      150,
+		FullScan:      true,
+		TopicsOrTypes: []string{decoder.TopicNativeTransfer},
+	}
+	mergedMixed, err := p.Merge([]model.QueryPlan{c1, nativeFull})
+	if err != nil {
+		t.Fatalf("mixed contract+native merge error: %v", err)
+	}
+	if mergedMixed.FullScan || !reflect.DeepEqual(mergedMixed.Contracts, []string{"0xtokena", "0xtokenb"}) {
+		t.Fatalf("expected contract filter preserved alongside native plan, got %+v", mergedMixed)
+	}
+	if !reflect.DeepEqual(mergedMixed.TopicsOrTypes, []string{"0xt1", decoder.TopicNativeTransfer}) {
+		t.Fatalf("unexpected mixed topics: %+v", mergedMixed.TopicsOrTypes)
 	}
 }

@@ -133,6 +133,11 @@ func (s *EVMScanner) FetchEvents(ctx context.Context, plan model.QueryPlan) ([]m
 			if err != nil {
 				return nil, fmt.Errorf("batch native txs [%d,%d]: %w", start, end, err)
 			}
+			// 统一以 Scanner 绑定的 ChainNetworkID 回填，避免 Dial 阶段尚未获知 netID 导致其为 0。
+			// Stamp Scanner's ChainNetworkID onto native events in case the client was dialed before EnsureNetwork.
+			for i := range chunk {
+				chunk[i].ChainNetworkID = s.opts.ChainNetworkID
+			}
 			events = append(events, chunk...)
 			start = end + 1
 		}
