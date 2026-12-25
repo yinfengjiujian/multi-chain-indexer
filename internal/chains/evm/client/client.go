@@ -26,18 +26,32 @@ var (
 // Options 配置 EVMClient 连接、网络标识、单次请求超时与退避重试策略。
 // Options configures EVMClient network metadata, per-request timeout, and retry policy.
 type Options struct {
-	Network        string
+	// 网络名称（如 ethereum-sepolia）。
+	// Network key identifier.
+	Network string
+	// 可选链网络 ID（Dial 后若尚未 EnsureNetwork 可为 0，由 EVMScanner 回填）。
+	// Optional surrogate network ID (stamped later by EVMScanner if 0).
 	ChainNetworkID uint64
-	RPCTimeout     time.Duration
-	Retry          RetryConfig
+	// 单次 RPC 请求超时时间。
+	// Per-request timeout duration.
+	RPCTimeout time.Duration
+	// 可重试 RPC 错误的退避策略配置。
+	// Retry backoff policy config.
+	Retry RetryConfig
 }
 
 // EVMClient 封装 go-ethereum 的 rpc.Client 与 ethclient.Client，提供超时、重试、批量拉头与身份校验能力。
 // EVMClient wraps go-ethereum rpc.Client and ethclient.Client with timeouts, retries, batched header fetching, and identity checks.
 type EVMClient struct {
+	// 底层 JSON-RPC 客户端（用于 BatchCallContext 等原生批量调用）。
+	// Low-level JSON-RPC client for batch calls.
 	rpcClient *rpc.Client
+	// go-ethereum 封装客户端（用于 ChainID / BlockNumber / FilterLogs）。
+	// Typed go-ethereum client wrapper.
 	ethClient *ethclient.Client
-	opts      Options
+	// 连接与重试参数配置。
+	// Client configuration options.
+	opts Options
 }
 
 // Dial 连接到指定 EVM JSON-RPC 节点并构造 EVMClient。

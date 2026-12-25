@@ -22,67 +22,139 @@ var envPlaceholderRE = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 // AppConfig 封装 V2 多环境多链 YAML 配置（支持基础默认层 + 环境层 + 环境变量占位符展开）。
 // AppConfig holds the V2 multi-environment, multi-chain YAML configuration with layered loading and env placeholder expansion.
 type AppConfig struct {
+	// 运行环境标识（test 或 production，不可与 APP_ENV 冲突）。
+	// Runtime environment identifier (test or production).
 	Environment model.Environment `yaml:"environment"`
-	Database    DatabaseConfig    `yaml:"database"`
-	Server      ServerConfig      `yaml:"server"`
-	Logging     LoggingConfig     `yaml:"logging"`
-	Chains      []ChainConfig     `yaml:"chains"`
+	// 数据库连接与连接池配置。
+	// Database connectivity and pool settings.
+	Database DatabaseConfig `yaml:"database"`
+	// HTTP API 服务配置。
+	// HTTP API server settings.
+	Server ServerConfig `yaml:"server"`
+	// 结构化日志配置。
+	// Structured logging settings.
+	Logging LoggingConfig `yaml:"logging"`
+	// 挂载的区块链网络配置列表。
+	// Configured chain networks.
+	Chains []ChainConfig `yaml:"chains"`
 }
 
 // DatabaseConfig 描述 PostgreSQL 连接池与连接串配置。
 // DatabaseConfig defines PostgreSQL connection string and pool settings.
 type DatabaseConfig struct {
-	DSN             string        `yaml:"dsn"`
-	MaxOpenConns    int           `yaml:"max_open_conns"`
-	MaxIdleConns    int           `yaml:"max_idle_conns"`
+	// PostgreSQL 连接串（通过 ${ENV_VAR} 注入；test 留空退回内存）。
+	// PostgreSQL DSN (empty falls back to memory only in test).
+	DSN string `yaml:"dsn"`
+	// 连接池最大打开连接数。
+	// Maximum open connections.
+	MaxOpenConns int `yaml:"max_open_conns"`
+	// 连接池最大空闲连接数（不得超过 MaxOpenConns）。
+	// Maximum idle connections.
+	MaxIdleConns int `yaml:"max_idle_conns"`
+	// 单个连接最长复用寿命。
+	// Maximum connection reuse lifetime.
 	ConnMaxLifetime time.Duration `yaml:"conn_max_lifetime"`
 }
 
 // ServerConfig 描述 HTTP API 服务监听与超时配置。
 // ServerConfig defines HTTP API listen address and timeout settings.
 type ServerConfig struct {
-	Addr         string        `yaml:"addr"`
-	ReadTimeout  time.Duration `yaml:"read_timeout"`
+	// HTTP 监听地址（本地默认 :18080）。
+	// Listen address.
+	Addr string `yaml:"addr"`
+	// 读取完整请求的超时时间。
+	// Request read timeout.
+	ReadTimeout time.Duration `yaml:"read_timeout"`
+	// 写入完整响应的超时时间。
+	// Response write timeout.
 	WriteTimeout time.Duration `yaml:"write_timeout"`
 }
 
 // LoggingConfig 描述日志级别与输出格式（text 或 json）。
 // LoggingConfig defines log verbosity level and output format (text or json).
 type LoggingConfig struct {
-	Level  string `yaml:"level"`
+	// 日志级别（debug / info / warn / error）。
+	// Log verbosity level.
+	Level string `yaml:"level"`
+	// 输出格式（text 或 json）。
+	// Log format (text or json).
 	Format string `yaml:"format"`
 }
 
 // ChainConfig 描述单条链网络的适配器连接参数、最终性策略与挂载任务列表。
 // ChainConfig defines adapter connectivity, finality policy, and tasks for a single chain network.
 type ChainConfig struct {
-	Key              string          `yaml:"key"`
-	Adapter          model.ChainType `yaml:"adapter"`
-	Enabled          bool            `yaml:"enabled"`
-	RPCURL           string          `yaml:"rpc_url"`
-	ExpectedChainID  string          `yaml:"expected_chain_id"`
-	Commitment       string          `yaml:"commitment"`
-	Confirmations    uint64          `yaml:"confirmations"`
-	UseFinalizedHead bool            `yaml:"use_finalized_head"`
-	MaxReorgDepth    uint64          `yaml:"max_reorg_depth"`
-	BatchSize        uint64          `yaml:"batch_size"`
-	HeaderBatchSize  uint64          `yaml:"header_batch_size"`
-	PollInterval     time.Duration   `yaml:"poll_interval"`
-	RPCTimeout       time.Duration   `yaml:"rpc_timeout"`
-	RPCMaxRetries    int             `yaml:"rpc_max_retries"`
-	Tasks            []TaskConfig    `yaml:"tasks"`
+	// 全局唯一网络键名（如 ethereum-sepolia）。
+	// Globally unique network key.
+	Key string `yaml:"key"`
+	// 适配器家族类型（evm / tron / solana）。
+	// Chain adapter family type.
+	Adapter model.ChainType `yaml:"adapter"`
+	// 是否启用本条链采集。
+	// Whether this chain is enabled.
+	Enabled bool `yaml:"enabled"`
+	// RPC 节点地址（通过 ${ENV_VAR} 注入，禁止硬编码密钥）。
+	// RPC endpoint URL injected via env var.
+	RPCURL string `yaml:"rpc_url"`
+	// 启动强校验的期望链 ID（如 EVM Sepolia=11155111）。
+	// Expected native chain ID checked on startup.
+	ExpectedChainID string `yaml:"expected_chain_id"`
+	// Solana 等链使用的确认级别（confirmed / finalized）。
+	// Commitment level for chains like Solana.
+	Commitment string `yaml:"commitment"`
+	// 安全头确认数缓冲（latest - confirmations）。
+	// Confirmation lag behind chain head.
+	Confirmations uint64 `yaml:"confirmations"`
+	// 是否优先追链原生 finalized 标签。
+	// Whether to follow the native finalized tag.
+	UseFinalizedHead bool `yaml:"use_finalized_head"`
+	// 自动回滚最大深度阈值（超过触发 ErrReorgTooDeep）。
+	// Maximum automatic rollback depth.
+	MaxReorgDepth uint64 `yaml:"max_reorg_depth"`
+	// 单轮同步最大区块数。
+	// Maximum blocks processed per sync cycle.
+	BatchSize uint64 `yaml:"batch_size"`
+	// 单次 JSON-RPC Batch 拉取区块头上限。
+	// Max block headers per JSON-RPC batch call.
+	HeaderBatchSize uint64 `yaml:"header_batch_size"`
+	// 追平安全头后的轮询间隔。
+	// Poll interval when caught up.
+	PollInterval time.Duration `yaml:"poll_interval"`
+	// 单次 RPC 调用超时时间。
+	// Per-request RPC timeout.
+	RPCTimeout time.Duration `yaml:"rpc_timeout"`
+	// 可重试 RPC 错误的最大退避重试次数。
+	// Max retries for retryable RPC errors.
+	RPCMaxRetries int `yaml:"rpc_max_retries"`
+	// 挂载在该链下的索引任务列表。
+	// Indexing tasks sharing this chain's fetch loop.
+	Tasks []TaskConfig `yaml:"tasks"`
 }
 
 // TaskConfig 描述挂在某条链网络下的单个索引任务配置。
 // TaskConfig defines a single indexing task attached to a chain network.
 type TaskConfig struct {
-	TaskKey        string         `yaml:"task_key"`
-	Decoder        string         `yaml:"decoder"`
-	DecoderVersion string         `yaml:"decoder_version"`
-	Scope          string         `yaml:"scope"`
-	ScopeParams    map[string]any `yaml:"scope_params"`
-	StartBlock     uint64         `yaml:"start_block"`
-	Enabled        bool           `yaml:"enabled"`
+	// 网络内唯一任务标识（对应 indexer_cursor.task_key）。
+	// Unique task key.
+	TaskKey string `yaml:"task_key"`
+	// 绑定的解码器名称。
+	// Bound decoder name.
+	Decoder string `yaml:"decoder"`
+	// 绑定的解码器版本。
+	// Bound decoder version.
+	DecoderVersion string `yaml:"decoder_version"`
+	// 过滤规则名称（full / contract / address / composite）。
+	// Scope filter name.
+	Scope string `yaml:"scope"`
+	// 过滤规则参数（序列化为 JSON 传给 Scope 工厂）。
+	// Scope initialization parameters.
+	ScopeParams map[string]any `yaml:"scope_params"`
+	// 首次无游标时的起始区块高度（0 表示从安全头开始）。
+	// Initial start block height (0 starts at safe head).
+	StartBlock uint64 `yaml:"start_block"`
+	// 是否启用该任务。
+	// Whether this task is enabled.
+	Enabled bool `yaml:"enabled"`
 }
 
 // defaultAppConfig 提供合理的跨环境基础默认值，避免零值结构体导致误配。

@@ -26,22 +26,44 @@ const (
 // DueDelivery 描述从 webhook_delivery 联表取出的待投递记录。
 // DueDelivery represents a due webhook delivery loaded alongside its endpoint config.
 type DueDelivery struct {
-	ID           int64
-	EndpointURL  string
+	// webhook_delivery 主键 ID。
+	// Delivery row primary key ID.
+	ID int64
+	// 回调目标 URL。
+	// Destination endpoint URL.
+	EndpointURL string
+	// HMAC 签名密钥所在的环境变量名。
+	// Env var name holding the signing secret.
 	SecretEnvKey string
-	EventID      string
-	Payload      []byte
+	// 供下游幂等去重的事件 ID。
+	// Idempotent event ID.
+	EventID string
+	// 待发送的 JSON 载荷字节。
+	// JSON payload bytes.
+	Payload []byte
+	// 已尝试投递次数。
+	// Previous attempt count.
 	AttemptCount int
 }
 
 // DeliveryOutcome 记录单次投递尝试后需写回数据库的终态或重试调度信息。
 // DeliveryOutcome captures the persisted outcome and optional next retry time for a delivery attempt.
 type DeliveryOutcome struct {
-	Status       string
+	// 目标状态（delivered / retrying / failed）。
+	// Resulting delivery status.
+	Status string
+	// 更新后的累计尝试次数。
+	// Updated attempt counter.
 	AttemptCount int
-	HTTPStatus   int
-	LastError    string
-	NextRetryAt  *time.Time
+	// 本次收到的 HTTP 状态码。
+	// Observed HTTP status code.
+	HTTPStatus int
+	// 失败原因摘要（成功为空）。
+	// Error summary if failed.
+	LastError string
+	// 下次重试时间（非 retrying 时为空）。
+	// Next scheduled retry timestamp.
+	NextRetryAt *time.Time
 }
 
 // DeliveryStore 抽象数据库投递队列读写契约（保持重启不丢失）。
@@ -54,23 +76,47 @@ type DeliveryStore interface {
 // WorkerOptions 配置持久化 Webhook 投递 Worker 的轮询与退避策略。
 // WorkerOptions configures polling cadence, batch limits, and retry backoff for webhook.Worker.
 type WorkerOptions struct {
+	// 所属链网络 ID。
+	// Owning chain network ID.
 	ChainNetworkID uint64
-	Interval       time.Duration
-	BatchSize      int
-	MaxAttempts    int
-	BaseBackoff    time.Duration
-	MaxBackoff     time.Duration
-	SecretLookup   func(envKey string) string
-	Logger         *slog.Logger
-	OnDelivered    func(count uint64)
+	// 扫描到期投递记录的轮询间隔。
+	// Polling interval.
+	Interval time.Duration
+	// 单轮最多投递条数。
+	// Max deliveries processed per tick.
+	BatchSize int
+	// 单条投递最大尝试次数（超过后标 failed）。
+	// Max attempts before marking failed.
+	MaxAttempts int
+	// 首次退避间隔。
+	// Initial backoff delay.
+	BaseBackoff time.Duration
+	// 退避上限间隔。
+	// Max backoff cap.
+	MaxBackoff time.Duration
+	// 环境变量密钥查找函数（默认 os.Getenv，单测可注入）。
+	// Secret lookup function defaulting to os.Getenv.
+	SecretLookup func(envKey string) string
+	// 结构化日志记录器。
+	// Structured logger.
+	Logger *slog.Logger
+	// 成功投递数量回调（用于 Prometheus 指标）。
+	// Optional metrics callback on successful deliveries.
+	OnDelivered func(count uint64)
 }
 
 // Worker 从数据库投递表读取到期记录，按环境变量引用解析 HMAC 密钥并投递重试。
 // Worker polls due rows from the DB delivery queue, resolves secrets via env refs, and dispatches signed HTTP POSTs.
 type Worker struct {
+	// 单次 HTTP 签名投递器。
+	// Underlying signed HTTP dispatcher.
 	dispatcher *Dispatcher
-	store      DeliveryStore
-	opts       WorkerOptions
+	// 持久化队列存储接口。
+	// Persistent delivery queue store.
+	store DeliveryStore
+	// Worker 运行参数配置。
+	// Worker options.
+	opts WorkerOptions
 }
 
 // NewWorker 创建可优雅停机的持久化 Webhook 投递 Worker。

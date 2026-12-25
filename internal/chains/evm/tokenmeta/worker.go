@@ -20,22 +20,44 @@ type TokenMetaStore interface {
 // WorkerOptions 配置代币元数据补全 Worker 的轮询间隔、批大小与失败冷却时间。
 // WorkerOptions configures polling interval, batch size, and failure cooldown for tokenmeta.Worker.
 type WorkerOptions struct {
+	// 所属链网络 ID。
+	// Owning chain network ID.
 	ChainNetworkID uint64
-	Interval       time.Duration
-	BatchSize      int
-	FailCooldown   time.Duration
-	Logger         *slog.Logger
-	OnUpdated      func(count uint64)
+	// 每轮扫描待补全代币的时间间隔。
+	// Polling interval.
+	Interval time.Duration
+	// 单轮最多解析的代币数量。
+	// Max tokens resolved per cycle.
+	BatchSize int
+	// 失败或空字段合约的冷却时间（避免反复请求）。
+	// Retry cooldown for failing/empty contracts.
+	FailCooldown time.Duration
+	// 结构化日志记录器。
+	// Structured logger.
+	Logger *slog.Logger
+	// 本轮成功回填数量后的指标回调（可选）。
+	// Optional metrics hook invoked on updates.
+	OnUpdated func(count uint64)
 }
 
 // Worker 定期扫描未补全 symbol/decimals 的 ERC-20 代币并异步调用 eth_call 回填数据库。
 // Worker periodically resolves pending ERC-20 token metadata via eth_call and persists updates.
 type Worker struct {
+	// 代币元数据 eth_call 解析器（带内存缓存）。
+	// Underlying eth_call token metadata resolver.
 	resolver *Resolver
-	store    TokenMetaStore
-	opts     WorkerOptions
+	// 元数据读写存储接口（PG 或内存）。
+	// Storage backend implementing TokenMetaStore.
+	store TokenMetaStore
+	// Worker 运行参数。
+	// Worker configuration options.
+	opts WorkerOptions
 
-	mu       sync.Mutex
+	// 互斥锁，保护 cooldown 映射并发安全。
+	// Mutex guarding the cooldown map.
+	mu sync.Mutex
+	// 失败合约地址 -> 冷却截止时间映射。
+	// Per-contract cooldown expiration timestamps.
 	cooldown map[string]time.Time
 }
 

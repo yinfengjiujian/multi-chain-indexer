@@ -1,0 +1,362 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/api"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/app"
+	evmclient "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/client"
+	evmfinality "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/finality"
+	evmplanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/planner"
+	evmscanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/scanner"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/config"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/ports"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/runner"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/scheduler"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/observability/logging"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/observability/metrics"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/storage/memory"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/storage/postgres"
+)
+
+// chainSetup 汇总单条链装配完成后的运行资源与关闭回调。
+// chainSetup bundles runtime components and cleanup callbacks for one configured chain.
+type chainSetup struct {
+	// 每条启用链的主采集循环单元（交给 Scheduler 并发调度）。
+	// Main ingest worker loops executed concurrently by Scheduler.
+	workers []scheduler.Worker
+	// 随 root ctx 运行的后台辅助任务列表（tokenmeta / 热加载 / Webhook 投递）。
+	// Background helper loops (tokenmeta, address reloader, webhook worker).
+	bgJobs []bgJob
+	// 所有注册到 HTTP API 的链网络目标（支持 ?network= 切换查询）。
+	// Chain network targets exposed through the HTTP API (?network=).
+	netTargets []api.NetworkTarget
+	// 默认主链的 RPC 适配器（不传 ?network= 时使用）。
+	// Default chain RPC adapter when ?network= is omitted.
+	primaryAdapter ports.ChainAdapter
+	// 默认主链在数据库中的 chain_network.id。
+	// Default chain_network.id in storage.
+	primaryNetID uint64
+	// 启动过程中打开的 RPC 连接与建议锁释放回调（退出时逆序调用）。
+	// Cleanup callbacks for opened RPC adapters and advisory locks (run in LIFO order).
+	closers []func()
+}
+
+// closeAll 按逆序释放所有已建立的 RPC 连接与 PostgreSQL 建议锁。
+// closeAll releases all acquired RPC adapters and advisory locks in reverse order.
+func (s *chainSetup) closeAll() {
+	for i := len(s.closers) - 1; i >= 0; i-- {
+		s.closers[i]()
+	}
+}
+
+// run 按清晰的启动流水线编排配置加载、存储初始化、链装配、HTTP 服务、后台 Worker 与优雅停机。
+// run orchestrates startup as a linear pipeline: config, store, chains, HTTP API, workers, and shutdown.
+func run(ctx context.Context, stop context.CancelFunc, mode app.Mode, basePath, envPath string) error {
+	// 第 1 步：加载分层 YAML 配置并初始化结构化日志。
+	// Step 1: Load layered YAML config and initialize structured logging.
+	cfg, err := config.LoadYAML(basePath, envPath)
+	if err != nil {
+		return err
+	}
+	logger, err := logging.New(cfg.Logging.Level, cfg.Logging.Format)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(logger)
+
+	// 第 2 步：筛选已启用的 EVM 链目标。
+	// Step 2: Select enabled EVM chain targets.
+	targets, err := filterEnabledEVMChains(cfg.Chains)
+	if err != nil {
+		return err
+	}
+
+	// 第 3 步：初始化存储层、静态注册表与指标注册表。
+	// Step 3: Initialize store, static registries, and metrics.
+	st, pgStore, err := initStore(ctx, logger, cfg, len(targets))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	regs, err := app.BuildDefaultRegistries()
+	if err != nil {
+		return err
+	}
+	met := metrics.NewRegistry()
+	met.SetGauge("indexer_up", 1)
+
+	// 第 4 步：逐链完成 RPC 建连、防混库校验、任务落表、建议锁与 Worker 装配。
+	// Step 4: Initialize each chain adapter, lock, tasks, and workers.
+	setup, err := setupChains(ctx, logger, mode, targets, st, pgStore, regs, met)
+	if err != nil {
+		return err
+	}
+	defer setup.closeAll()
+
+	// 第 5 步：装配并在 all / api 模式下启动 HTTP API 服务。
+	// Step 5: Build and optionally start the HTTP API server.
+	httpSrv, err := buildHTTPServer(cfg, logger, met, st, setup)
+	if err != nil {
+		return err
+	}
+	if mode == app.ModeAll || mode == app.ModeAPI {
+		go startHTTPServer(httpSrv, logger, cfg.Server.Addr, mode, stop)
+	}
+
+	// 第 6 步：运行主调度器与后台 Worker；纯 api 模式仅阻塞等待退出信号。
+	// Step 6: Run scheduler and background workers, or block on ctx in api-only mode.
+	if mode == app.ModeAll || mode == app.ModeIndexer {
+		if len(setup.workers) == 0 {
+			return errors.New("no runnable chain workers configured (enable at least one task)")
+		}
+		waitBG := startBackgroundJobs(ctx, setup.bgJobs)
+		sched, err := scheduler.New(logger, setup.workers...)
+		if err != nil {
+			return err
+		}
+		_ = sched.Run(ctx)
+		waitBG()
+	} else {
+		<-ctx.Done()
+	}
+
+	// 第 7 步：优雅排空 HTTP 在途请求（最长 5 秒）。
+	// Step 7: Gracefully drain in-flight HTTP requests for up to 5 seconds.
+	if mode == app.ModeAll || mode == app.ModeAPI {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutdownCtx)
+	}
+	return ctx.Err()
+}
+
+// filterEnabledEVMChains 返回所有启用且适配类型为 evm 的链配置。
+// filterEnabledEVMChains returns all enabled EVM chain configs.
+func filterEnabledEVMChains(chains []config.ChainConfig) ([]config.ChainConfig, error) {
+	var targets []config.ChainConfig
+	for _, ch := range chains {
+		if ch.Enabled && ch.Adapter == model.ChainTypeEVM {
+			targets = append(targets, ch)
+		}
+	}
+	if len(targets) == 0 {
+		return nil, errors.New("no enabled evm chain found in config")
+	}
+	return targets, nil
+}
+
+// initStore 按 DSN 决定使用 PostgreSQL 持久化存储还是测试用内存存储。
+// initStore opens PostgreSQL when DSN is configured, falling back to memory in test mode.
+func initStore(ctx context.Context, logger *slog.Logger, cfg config.AppConfig, chainCount int) (networkStore, *postgres.IngestPostgresStore, error) {
+	if cfg.Database.DSN != "" {
+		pg, err := postgres.NewIngestPostgresStore(ctx, cfg.Database.DSN)
+		if err != nil {
+			return nil, nil, err
+		}
+		logger.Info("using PostgreSQL store", "env", cfg.Environment, "chains", chainCount)
+		return pg, pg, nil
+	}
+	logger.Warn("database.dsn empty; using ephemeral in-memory store", "env", cfg.Environment, "chains", chainCount)
+	return memory.NewIngestMemoryStore(), nil, nil
+}
+
+// setupChains 遍历所有启用链并完成建连、校验、建议锁和 Worker 装配；途中出错会立即清理已打开资源。
+// setupChains wires every enabled chain and cleans up already-opened resources if any step fails.
+func setupChains(
+	ctx context.Context,
+	logger *slog.Logger,
+	mode app.Mode,
+	targets []config.ChainConfig,
+	st networkStore,
+	pgStore *postgres.IngestPostgresStore,
+	regs *app.Registries,
+	met *metrics.Registry,
+) (*chainSetup, error) {
+	setup := &chainSetup{}
+	for _, target := range targets {
+		if err := setupOneChain(ctx, logger, mode, target, st, pgStore, regs, met, setup); err != nil {
+			setup.closeAll()
+			return nil, err
+		}
+	}
+	return setup, nil
+}
+
+// setupOneChain 完成单条链的 RPC 建连、防混库、任务同步、加锁与 Worker/后台任务装配。
+// setupOneChain initializes one chain's adapter, network identity, lock, ingestor, and helper jobs.
+func setupOneChain(
+	ctx context.Context,
+	logger *slog.Logger,
+	mode app.Mode,
+	target config.ChainConfig,
+	st networkStore,
+	pgStore *postgres.IngestPostgresStore,
+	regs *app.Registries,
+	met *metrics.Registry,
+	setup *chainSetup,
+) error {
+	logger.Info("initializing chain worker",
+		"network", target.Key,
+		"mode", mode,
+		"rpc", logging.RedactURL(target.RPCURL),
+		"tasks", len(target.Tasks),
+	)
+
+	adapter, err := evmclient.Dial(ctx, target.RPCURL, evmclient.Options{
+		Network:    target.Key,
+		RPCTimeout: target.RPCTimeout,
+		Retry: evmclient.RetryConfig{
+			MaxRetries: target.RPCMaxRetries,
+			BaseDelay:  200 * time.Millisecond,
+			MaxDelay:   5 * time.Second,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	setup.closers = append(setup.closers, func() { _ = adapter.Close() })
+
+	ident, err := app.VerifyNetworkIdentity(ctx, adapter, target.ExpectedChainID, "")
+	if err != nil {
+		return err
+	}
+	netID, err := st.EnsureNetwork(ctx, ident)
+	if err != nil {
+		return err
+	}
+	if err := st.SyncTasks(ctx, netID, toTaskSpecs(target.Tasks)); err != nil {
+		return err
+	}
+
+	if setup.primaryAdapter == nil {
+		setup.primaryAdapter = adapter
+		setup.primaryNetID = netID
+	}
+	setup.netTargets = append(setup.netTargets, api.NetworkTarget{
+		Network:        target.Key,
+		ChainNetworkID: netID,
+		Adapter:        adapter,
+	})
+
+	if pgStore != nil && (mode == app.ModeAll || mode == app.ModeIndexer) {
+		lockKey := networkLockKey(target.Key)
+		lock, err := pgStore.AcquireAdvisoryLock(ctx, lockKey)
+		if err != nil {
+			return err
+		}
+		setup.closers = append(setup.closers, func() { _ = lock.Release(context.Background()) })
+		logger.Info("acquired advisory lock", "network", target.Key, "lockKey", lockKey)
+	}
+
+	tasks, err := app.BuildTaskBindings(target, regs)
+	if err != nil {
+		return err
+	}
+	if len(tasks) == 0 {
+		logger.Warn("chain has no enabled tasks; skipping worker", "network", target.Key)
+		return nil
+	}
+
+	sc := evmscanner.NewEVMScanner(adapter, evmscanner.Options{
+		ChainNetworkID:  netID,
+		HeaderBatchSize: target.HeaderBatchSize,
+	})
+	pl := evmplanner.NewEVMPlanner()
+	pol := evmfinality.NewEVMFinalityPolicy(evmfinality.PolicyOptions{
+		Confirmations:    target.Confirmations,
+		UseFinalizedHead: target.UseFinalizedHead,
+		MaxReorgDepth:    target.MaxReorgDepth,
+	})
+	ing, err := runner.NewIngestor(adapter, sc, sc, pl, pl, pol, st, tasks, runner.IngestorOptions{
+		ChainNetworkID: netID,
+		BatchSize:      target.BatchSize,
+		Logger:         logger,
+	})
+	if err != nil {
+		return err
+	}
+
+	setup.workers = append(setup.workers, scheduler.Worker{
+		Network:      target.Key,
+		PollInterval: target.PollInterval,
+		SyncOnce:     ing.SyncOnce,
+		OnSynced: func(blocks uint64) {
+			met.AddCounter("indexer_blocks_ingested_total", blocks)
+		},
+		OnError: func(error) {
+			met.AddCounter("indexer_sync_errors_total", 1)
+		},
+	})
+
+	if mode == app.ModeAll || mode == app.ModeIndexer {
+		jobs, err := buildChainBackgroundJobs(logger, met, st, pgStore, target, netID, tasks)
+		if err != nil {
+			return err
+		}
+		setup.bgJobs = append(setup.bgJobs, jobs...)
+	}
+
+	logger.Info("chain worker ready", "network", target.Key, "networkID", netID, "chainID", ident.NativeChainID, "enabledTasks", len(tasks))
+	return nil
+}
+
+// buildHTTPServer 初始化管理鉴权并构造带指标、日志与多链切换的 HTTP 服务。
+// buildHTTPServer configures admin auth and builds the HTTP server with metrics, logging, and network routing.
+func buildHTTPServer(
+	cfg config.AppConfig,
+	logger *slog.Logger,
+	met *metrics.Registry,
+	st networkStore,
+	setup *chainSetup,
+) (*http.Server, error) {
+	adminUser := os.Getenv("ADMIN_USER")
+	adminPass := os.Getenv("ADMIN_PASS")
+	if cfg.Environment == model.EnvTest {
+		if adminUser == "" {
+			adminUser = "admin"
+		}
+		if adminPass == "" {
+			adminPass = "admin123"
+		}
+	}
+
+	var authMgr *api.AuthManager
+	if adminUser != "" || adminPass != "" {
+		var err error
+		authMgr, err = api.NewAuthManager(api.AuthConfig{
+			Username: adminUser,
+			Password: adminPass,
+			Secret:   os.Getenv("ADMIN_TOKEN_SECRET"),
+		})
+		if err != nil {
+			return nil, err
+		}
+	} else if cfg.Environment == model.EnvProduction {
+		return nil, errors.New("ADMIN_USER and ADMIN_PASS must be configured in production")
+	}
+
+	return api.NewServer(st, setup.primaryAdapter, setup.primaryNetID).
+		WithNetworks(setup.netTargets...).
+		WithAuth(authMgr).
+		WithLogger(logger).
+		WithMetrics(met.Handler()).
+		NewHTTPServer(cfg.Server.Addr, cfg.Server.ReadTimeout, cfg.Server.WriteTimeout), nil
+}
+
+// startHTTPServer 在独立协程中启动监听，遇到非正常关闭错误时触发进程退出信号。
+// startHTTPServer runs ListenAndServe and triggers stop on unexpected errors.
+func startHTTPServer(srv *http.Server, logger *slog.Logger, addr string, mode app.Mode, stop context.CancelFunc) {
+	logger.Info("HTTP API listening", "addr", addr, "mode", mode)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Error("HTTP server failed", "err", err)
+		stop()
+	}
+}

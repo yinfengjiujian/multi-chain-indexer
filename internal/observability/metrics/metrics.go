@@ -10,8 +10,14 @@ import (
 // Registry 提供零多余依赖的 Prometheus 文本格式指标收集器（支持 Gauge 与 Counter）。
 // Registry provides a zero-dependency Prometheus text-format metrics collector supporting gauges and counters.
 type Registry struct {
-	mu       sync.RWMutex
-	gauges   map[string]float64
+	// 读写锁，保护 gauges 与 counters 在多协程并发更新和 /metrics 抓取时不发生数据竞争。
+	// Read-write mutex guarding gauges and counters against concurrent mutation and scrapes.
+	mu sync.RWMutex
+	// 仪表盘指标（可增可减的瞬时值，如 indexer_up=1、延迟 lag）。
+	// Gauge metrics representing point-in-time values (e.g., indexer_up=1, lag).
+	gauges map[string]float64
+	// 计数器指标（只增不减的累计值，如已入库区块总数、错误总数）。
+	// Counter metrics representing monotonically increasing totals (e.g., blocks ingested, errors).
 	counters map[string]uint64
 }
 

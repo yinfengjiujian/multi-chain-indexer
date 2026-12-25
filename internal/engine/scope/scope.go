@@ -111,7 +111,11 @@ type contractParams struct {
 // ContractScope 仅匹配位于指定合约白名单内的原始事件（O(1) 哈希查找）。
 // ContractScope matches raw events emitted by an allowlisted set of contracts using O(1) lookup.
 type ContractScope struct {
-	set  map[string]struct{}
+	// 归一化后的合约地址哈希集合（O(1) 匹配）。
+	// Normalized contract address set for O(1) lookup.
+	set map[string]struct{}
+	// 排序后的合约地址切片（供 QueryPlanner 下推 RPC）。
+	// Sorted contract list passed to QueryPlanner.
 	list []string
 }
 
@@ -175,7 +179,11 @@ type addressParams struct {
 // AddressScope 维护并发安全的内存监听地址集合，供热加载与 O(1) 事件参与方匹配。
 // AddressScope maintains a concurrency-safe in-memory set of watched addresses for hot reload and O(1) matching.
 type AddressScope struct {
-	mu    sync.RWMutex
+	// 读写锁，保护 addrs 支持后台热加载与主采集并发读取。
+	// Read-write mutex allowing concurrent matching and hot reload.
+	mu sync.RWMutex
+	// 归一化后的监听地址集合。
+	// Set of normalized watched addresses.
 	addrs map[string]struct{}
 }
 
@@ -302,7 +310,11 @@ type compositeChild struct {
 // CompositeScope 使用 AND 或 OR 组合多个子 Scope，支持嵌套复杂业务过滤逻辑。
 // CompositeScope combines multiple child scopes with AND or OR semantics for nested business filters.
 type CompositeScope struct {
-	op       LogicalOp
+	// 组合布尔运算符（and 或 or）。
+	// Boolean operator (and / or).
+	op LogicalOp
+	// 子 Scope 列表（支持递归嵌套）。
+	// Child scopes evaluated with short-circuiting.
 	children []ports.Scope
 }
 

@@ -17,14 +17,22 @@ var _ ports.FinalityPolicy = (*EVMFinalityPolicy)(nil)
 // PolicyOptions 配置 EVM 最终性策略参数（确认缓冲、原生 finalized 标签开关与最大回滚深度）。
 // PolicyOptions configures EVM finality settings including confirmation lag, finalized head usage, and max reorg depth.
 type PolicyOptions struct {
-	Confirmations    uint64
+	// 确认数缓冲（未开 UseFinalizedHead 时追 latest - Confirmations）。
+	// Confirmation lag behind chain head.
+	Confirmations uint64
+	// 是否优先追链原生 finalized 高度标签。
+	// Whether to prefer the native finalized tag.
 	UseFinalizedHead bool
-	MaxReorgDepth    uint64
+	// 自动回滚最大深度阈值（0 表示不限，超限返回 ErrReorgTooDeep）。
+	// Maximum automatic rollback depth before refusing deletion.
+	MaxReorgDepth uint64
 }
 
 // EVMFinalityPolicy 实现 EVM 链的安全头计算、parentHash 连续性校验与 Reorg 深度安全阀。
 // EVMFinalityPolicy implements EVM safe-head computation, parentHash continuity checking, and reorg depth guards.
 type EVMFinalityPolicy struct {
+	// 最终性策略参数。
+	// Finality policy options.
 	opts PolicyOptions
 }
 

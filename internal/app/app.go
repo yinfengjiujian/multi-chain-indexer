@@ -50,7 +50,11 @@ func ParseMode(raw string) (Mode, error) {
 // Registries 汇集编译期静态注册的 Scope 与 Decoder 注册表。
 // Registries groups the statically registered Scope and Decoder registries.
 type Registries struct {
-	Scopes   *registry.ScopeRegistry
+	// 过滤规则工厂注册表（full / contract / address / composite）。
+	// Registry of task scope factories.
+	Scopes *registry.ScopeRegistry
+	// 事件解码器注册表（按 chainType/name@version 索引）。
+	// Registry of versioned decoders keyed by chainType/name@version.
 	Decoders *registry.DecoderRegistry
 }
 

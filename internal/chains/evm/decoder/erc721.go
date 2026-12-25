@@ -18,6 +18,8 @@ const NameERC721Transfer = "erc721_transfer"
 // ERC721TransferExt 保存 ERC-721 转账专属扩展字段（TokenID），挂载在 DecodedRecord.Extension 上。
 // ERC721TransferExt carries ERC-721-specific metadata (TokenID) attached to DecodedRecord.Extension.
 type ERC721TransferExt struct {
+	// NFT 的 uint256 tokenId 十进制字符串。
+	// Decimal string representation of the NFT tokenId.
 	TokenID string
 }
 

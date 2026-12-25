@@ -16,42 +16,94 @@ import (
 // NetworkTarget 描述 API 层可按 ?network= 切换查询的单条链网络目标。
 // NetworkTarget identifies a chain network queryable through the API via ?network=.
 type NetworkTarget struct {
-	Network        string
+	// 链网络名称（如 ethereum-sepolia）。
+	// Chain network key (e.g., ethereum-sepolia).
+	Network string
+	// 数据库 chain_network.id 外键。
+	// Surrogate chain_network.id.
 	ChainNetworkID uint64
-	Adapter        ports.ChainAdapter
+	// 可选链适配器（用于 /api/v1/status 查最新块高计算延迟）。
+	// Optional adapter used to fetch live chain head for lag calculation.
+	Adapter ports.ChainAdapter
 }
 
 // transferDTO 是对外 JSON 序列化的转账记录视图，金额统一用十进制字符串避免精度丢失。
 // transferDTO is the JSON response shape for a decoded transfer, encoding amounts as decimal strings.
 type transferDTO struct {
-	ID             int64  `json:"id"`
-	TaskKey        string `json:"taskKey"`
-	BlockHeight    uint64 `json:"blockHeight"`
-	TxHash         string `json:"txHash"`
-	EventIndex     string `json:"eventIndex"`
-	TokenAddress   string `json:"tokenAddress"`
-	TokenSymbol    string `json:"tokenSymbol,omitempty"`
-	TokenDecimals  int    `json:"tokenDecimals,omitempty"`
-	FromAddress    string `json:"fromAddress"`
-	ToAddress      string `json:"toAddress"`
-	AmountRaw      string `json:"amountRaw"`
-	TransferType   string `json:"transferType"`
-	DecoderName    string `json:"decoderName"`
+	// 记录主键 ID（Keyset 分页游标第二键）。
+	// Monotonic row ID used as the keyset tie-breaker.
+	ID int64 `json:"id"`
+	// 产出该记录的索引任务名。
+	// Task key that emitted this transfer.
+	TaskKey string `json:"taskKey"`
+	// 所在区块高度。
+	// Block height.
+	BlockHeight uint64 `json:"blockHeight"`
+	// 交易哈希。
+	// Transaction hash.
+	TxHash string `json:"txHash"`
+	// 事件定位标识（logIndex 或原生转账 "tx"）。
+	// Event position locator.
+	EventIndex string `json:"eventIndex"`
+	// 代币合约地址（原生币为 "NATIVE"）。
+	// Token contract address (or "NATIVE").
+	TokenAddress string `json:"tokenAddress"`
+	// 可选代币符号（从 chain_token 关联）。
+	// Optional token symbol enriched from chain_token.
+	TokenSymbol string `json:"tokenSymbol,omitempty"`
+	// 可选代币小数位数（从 chain_token 关联）。
+	// Optional token decimals enriched from chain_token.
+	TokenDecimals int `json:"tokenDecimals,omitempty"`
+	// 转出方地址。
+	// Sender address.
+	FromAddress string `json:"fromAddress"`
+	// 接收方地址。
+	// Recipient address.
+	ToAddress string `json:"toAddress"`
+	// 最小单位精确金额（十进制字符串，防 JS Number 丢失 uint256 精度）。
+	// Exact base-unit amount as a decimal string.
+	AmountRaw string `json:"amountRaw"`
+	// 资产类别（NATIVE / TOKEN / NFT）。
+	// Asset type category.
+	TransferType string `json:"transferType"`
+	// 解码器名称。
+	// Decoder name.
+	DecoderName string `json:"decoderName"`
+	// 解码器版本号。
+	// Decoder version.
 	DecoderVersion string `json:"decoderVersion"`
 }
 
 // Server 提供基于标准库 net/http 的多链索引查询、状态与监控指标 API。
 // Server provides the multi-chain query, status, and metrics HTTP API using only stdlib net/http.
 type Server struct {
-	store          ports.QueryStore
-	admin          ports.AdminStore
-	adapter        ports.ChainAdapter
-	auth           *AuthManager
-	logger         *slog.Logger
+	// 只读业务查询存储（PG 或内存）。
+	// Read-only query persistence contract.
+	store ports.QueryStore
+	// 可选管理后台 CRUD 存储（监听地址、Webhook、死信队列）。
+	// Optional admin CRUD persistence contract.
+	admin ports.AdminStore
+	// 默认链的 RPC 适配器（查询链头计算延迟）。
+	// Default chain RPC adapter.
+	adapter ports.ChainAdapter
+	// 登录鉴权管理器（签发与校验 HMAC Bearer Token）。
+	// Admin bearer-token authentication manager.
+	auth *AuthManager
+	// 结构化日志记录器。
+	// Structured logger instance.
+	logger *slog.Logger
+	// 默认链网络 ID。
+	// Default chain network ID.
 	chainNetworkID uint64
-	networks       []NetworkTarget
-	networkByKey   map[string]NetworkTarget
-	mux            *http.ServeMux
+	// 已注册的全部链网络列表（用于 /api/v1/chains 展示）。
+	// Registered chain targets returned by /api/v1/chains.
+	networks []NetworkTarget
+	// 网络名到目标配置的索引映射（支持 ?network= O(1) 切换）。
+	// Lookup map from network key to target config.
+	networkByKey map[string]NetworkTarget
+	// 标准库 HTTP 路由复用器。
+	// Standard library HTTP ServeMux router.
+	mux *http.ServeMux
 }
 
 // NewServer 创建并注册 /healthz、/api/v1/chains、/api/v1/status、/api/v1/tasks 与 /api/v1/transfers 路由。

@@ -16,8 +16,14 @@ var TransferEventTopic = common.HexToHash("0xddf252ad1be2c89b69c2b068fc378daa952
 // LogPayload 保留 EVM 日志的原生 Topic 与 Data 字段，作为 model.RawEvent.Payload 供解码器消费。
 // LogPayload holds native EVM log topics and data as model.RawEvent.Payload for downstream decoders.
 type LogPayload struct {
-	Topics  []string
-	Data    []byte
+	// 日志 Topics 数组（小写 0x... 十六进制字符串）。
+	// Log topic strings (lowercased hex).
+	Topics []string
+	// 日志非索引字节数据（已做深拷贝）。
+	// Copied non-indexed log data bytes.
+	Data []byte
+	// 是否被节点标记为分叉作废日志。
+	// Whether the log was removed by a reorg.
 	Removed bool
 }
 

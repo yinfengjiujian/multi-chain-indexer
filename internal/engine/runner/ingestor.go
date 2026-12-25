@@ -13,10 +13,18 @@ import (
 // TaskBinding 表示挂载在单条链网络上的单个已装配任务（独立游标、过滤 Scope 与固定版本 Decoder）。
 // TaskBinding represents a single assembled task attached to a chain network with its own cursor, Scope, and Decoder.
 type TaskBinding struct {
-	TaskKey    string
+	// 任务唯一标识（对应 indexer_cursor.task_key）。
+	// Unique task key identifier.
+	TaskKey string
+	// 任务首次启动起始高度。
+	// Initial start block height for the task.
 	StartBlock uint64
-	Scope      ports.Scope
-	Decoder    ports.Decoder
+	// 过滤规则实现（full / contract / address / composite）。
+	// Task event scope matcher.
+	Scope ports.Scope
+	// 固定版本的事件解码器。
+	// Pinned-version event decoder.
+	Decoder ports.Decoder
 }
 
 // ReorgGuard 抽象可选的最大回滚深度安全阀检查（由链 FinalityPolicy 按需实现）。
@@ -28,25 +36,53 @@ type ReorgGuard interface {
 // IngestorOptions 配置单链 Ingestor 的网络 ID、批大小与起始高度。
 // IngestorOptions configures network identity, batch size, and start height for a single-chain Ingestor.
 type IngestorOptions struct {
+	// 所属链网络 ID（chain_network.id）。
+	// Owning chain network ID.
 	ChainNetworkID uint64
-	BatchSize      uint64
-	StartBlock     uint64
-	Logger         *slog.Logger
+	// 单轮最多采集处理的区块数量。
+	// Maximum blocks processed per sync cycle.
+	BatchSize uint64
+	// 无游标时的默认起始区块高度（0 表示从安全头开始）。
+	// Default start height when no cursor exists (0 starts at safe head).
+	StartBlock uint64
+	// 结构化日志记录器。
+	// Structured logger instance.
+	Logger *slog.Logger
 }
 
 // Ingestor 按「链网络」单实例运行：合并多任务 QueryPlan、每块仅拉一次 RPC，并在内存扇出给所有任务后原子提交。
 // Ingestor runs once per chain network: it merges task QueryPlans, fetches each block once, fans out in memory, and commits atomically.
 type Ingestor struct {
-	adapter  ports.ChainAdapter
-	blocks   ports.BlockScanner
-	events   ports.EventScanner
-	planner  ports.QueryPlanner
-	merger   ports.PlanMerger
+	// 链适配器（获取最新高度、验证身份等）。
+	// Chain adapter for head height and connectivity.
+	adapter ports.ChainAdapter
+	// 区块头批量采集器。
+	// Batch block header scanner.
+	blocks ports.BlockScanner
+	// 原始事件采集器（日志二分拆批 / 按需原生扫块）。
+	// Raw event scanner supporting logs and on-demand native transfers.
+	events ports.EventScanner
+	// 单任务查询计划生成器。
+	// Per-task query planner.
+	planner ports.QueryPlanner
+	// 多任务查询计划合并器（取最小并集）。
+	// Multi-task query plan merger.
+	merger ports.PlanMerger
+	// 最终性与 Reorg 安全策略。
+	// Finality and reorg policy.
 	finality ports.FinalityPolicy
-	store    ports.IngestStore
-	tasks    []TaskBinding
-	opts     IngestorOptions
-	log      *slog.Logger
+	// 原子事务存储契约（PG 或内存）。
+	// Atomic ingest persistence store.
+	store ports.IngestStore
+	// 挂载在当前链下的所有启用任务绑定列表。
+	// Enabled task bindings sharing this chain fetch loop.
+	tasks []TaskBinding
+	// 运行参数配置。
+	// Ingestor options.
+	opts IngestorOptions
+	// 结构化日志器。
+	// Structured logger.
+	log *slog.Logger
 }
 
 // NewIngestor 创建单链多任务扇出 Ingestor 实例。

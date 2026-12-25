@@ -30,23 +30,47 @@ const (
 // Options 配置 ERC-20 元数据解析器的超时与原生币默认展示信息。
 // Options configures HTTP timeout and default native coin metadata for Resolver.
 type Options struct {
-	Timeout        time.Duration
-	HTTPClient     *http.Client
-	NativeSymbol   string
-	NativeName     string
+	// 单次 eth_call HTTP 超时时间（默认 5s）。
+	// HTTP request timeout.
+	Timeout time.Duration
+	// 可选自定义 HTTP 客户端（单测可注入 Mock）。
+	// Optional custom HTTP client.
+	HTTPClient *http.Client
+	// 原生币哨兵地址默认符号（如 ETH）。
+	// Default symbol for NATIVE coin.
+	NativeSymbol string
+	// 原生币默认全称（如 Ether）。
+	// Default full name for NATIVE coin.
+	NativeName string
+	// 原生币默认小数位（默认 18）。
+	// Default decimals for NATIVE coin.
 	NativeDecimals int
 }
 
 // Resolver 通过零额外依赖的 JSON-RPC eth_call 解析并缓存 ERC-20 symbol/name/decimals。
 // Resolver resolves and caches ERC-20 symbol/name/decimals via stdlib JSON-RPC eth_call requests.
 type Resolver struct {
-	rpcURL         string
-	httpClient     *http.Client
-	nativeSymbol   string
-	nativeName     string
+	// JSON-RPC 节点 URL。
+	// Target JSON-RPC endpoint URL.
+	rpcURL string
+	// 复用的 HTTP 客户端。
+	// Shared HTTP client.
+	httpClient *http.Client
+	// 原生币默认符号。
+	// Default native coin symbol.
+	nativeSymbol string
+	// 原生币默认名称。
+	// Default native coin name.
+	nativeName string
+	// 原生币默认小数位。
+	// Default native coin decimals.
 	nativeDecimals int
 
-	mu    sync.RWMutex
+	// 读写锁，保护 cache 内存缓存并发访问安全。
+	// Read-write mutex protecting the token metadata cache.
+	mu sync.RWMutex
+	// 小写合约地址 -> 已解析元数据缓存。
+	// Cache mapping lowercase contract address to TokenMeta.
 	cache map[string]model.TokenMeta
 }
 

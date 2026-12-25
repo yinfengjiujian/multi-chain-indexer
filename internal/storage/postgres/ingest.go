@@ -26,6 +26,8 @@ var (
 // IngestPostgresStore 基于 V2 多链核心表实现原子批量写入、防混库校验与 ON DELETE CASCADE 分叉回滚。
 // IngestPostgresStore implements runner.IngestStore against the V2 multi-chain core schema.
 type IngestPostgresStore struct {
+	// pgx 连接池句柄（底层管理并发数据库连接复用）。
+	// Underlying pgxpool connection pool.
 	pool *pgxpool.Pool
 }
 
@@ -115,8 +117,12 @@ func (p *IngestPostgresStore) SyncTasks(ctx context.Context, chainNetworkID uint
 // AdvisoryLock 持有专属 PostgreSQL 连接以保持会话级建议锁有效，调用 Release 解锁并归还连接。
 // AdvisoryLock holds a dedicated PostgreSQL connection to keep a session advisory lock active until Release is called.
 type AdvisoryLock struct {
+	// 单独从连接池借出并长期持有的专属连接（断连后 PG 会自动释放锁）。
+	// Dedicated pool connection held for the lifetime of the advisory lock.
 	conn *pgxpool.Conn
-	key  int64
+	// 由 networkLockKey 计算出的 63 位确定性锁 ID。
+	// Deterministic 63-bit lock key derived via networkLockKey.
+	key int64
 }
 
 // Release 释放会话级建议锁并将专属连接归还连接池。

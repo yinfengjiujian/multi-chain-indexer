@@ -9,8 +9,14 @@ import (
 // AddressUpdate 描述 watched_address 表中的单条增量变更记录。
 // AddressUpdate represents a single incremental change row from watched_address.
 type AddressUpdate struct {
-	ID      uint64
+	// watched_address 主键 ID（用于增量游标推进）。
+	// Primary key ID used as the reload cursor.
+	ID uint64
+	// 监听地址。
+	// Watched address string.
 	Address string
+	// true 表示加入监听集合，false 表示移除。
+	// True to add, false to remove from memory.
 	Enabled bool
 }
 
@@ -23,11 +29,21 @@ type AddressLoader interface {
 // AddressReloader 按 id 游标增量热加载 watched_address 变更到内存 AddressScope，避免全表扫描。
 // AddressReloader incrementally syncs watched_address changes into an AddressScope using an ID cursor.
 type AddressReloader struct {
-	scope  *AddressScope
+	// 目标内存监听地址集合。
+	// Target in-memory AddressScope.
+	scope *AddressScope
+	// 增量数据读取接口。
+	// Incremental loader backend.
 	loader AddressLoader
-	limit  int
+	// 单轮最多拉取变更条数。
+	// Max updates loaded per sync.
+	limit int
 
-	mu     sync.Mutex
+	// 互斥锁，保护 SyncOnce 与 LastID 并发访问安全。
+	// Mutex guarding lastID and sync cycles.
+	mu sync.Mutex
+	// 已成功同步到的最大 watched_address ID。
+	// Highest watched_address ID applied so far.
 	lastID uint64
 }
 

@@ -16,26 +16,46 @@ import (
 // AuthConfig 配置管理后台登录账号与 Token 有效期（零外部依赖）。
 // AuthConfig configures admin login credentials and HMAC token lifetime without external dependencies.
 type AuthConfig struct {
+	// 管理员登录用户名。
+	// Admin login username.
 	Username string
+	// 管理员登录密码。
+	// Admin login password.
 	Password string
-	Secret   string
-	TTL      time.Duration
+	// HMAC-SHA256 签名密钥（留空时启动生成随机进程级密钥）。
+	// HMAC signing secret (random if omitted).
+	Secret string
+	// Token 有效期（默认 24h）。
+	// Bearer token lifetime.
+	TTL time.Duration
 }
 
 // AuthManager 使用 HMAC-SHA256 签发并校验无状态 Bearer Token。
 // AuthManager signs and verifies stateless HMAC-SHA256 bearer tokens for the admin API.
 type AuthManager struct {
+	// 期望登录用户名。
+	// Configured username.
 	username string
+	// 期望登录密码。
+	// Configured password.
 	password string
-	secret   []byte
-	ttl      time.Duration
+	// 用于签名与验签的 HMAC 密钥字节。
+	// HMAC secret bytes.
+	secret []byte
+	// Token 签发有效期。
+	// Token lifetime duration.
+	ttl time.Duration
 }
 
 // tokenClaims 描述签发给前端管理后台的 Token 载荷。
 // tokenClaims represents the JSON payload embedded inside an issued bearer token.
 type tokenClaims struct {
+	// 用户名主体（subject）。
+	// Authenticated username.
 	Sub string `json:"sub"`
-	Exp int64  `json:"exp"`
+	// 过期时间戳（Unix 秒）。
+	// Expiration timestamp in Unix seconds.
+	Exp int64 `json:"exp"`
 }
 
 // NewAuthManager 构造 AuthManager；若未提供 Secret 则自动生成进程级随机密钥。

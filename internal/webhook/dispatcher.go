@@ -20,32 +20,54 @@ const (
 // RetryConfig 配置 Webhook 投递的指数退避重试参数。
 // RetryConfig controls exponential backoff retries for webhook deliveries.
 type RetryConfig struct {
+	// 最大重试次数（不含首次尝试）。
+	// Maximum retry attempts after the initial call.
 	MaxRetries int
-	BaseDelay  time.Duration
-	MaxDelay   time.Duration
+	// 首次退避等待时间。
+	// Initial backoff delay.
+	BaseDelay time.Duration
+	// 退避等待上限时间。
+	// Maximum backoff delay cap.
+	MaxDelay time.Duration
 }
 
 // Target 描述单个 Webhook 回调端点及其签名密钥。
 // Target describes a single webhook endpoint URL and its signing secret bytes.
 type Target struct {
-	URL     string
-	Secret  []byte
+	// 回调目标 HTTP/HTTPS URL。
+	// Destination callback URL.
+	URL string
+	// HMAC-SHA256 签名密钥字节（仅在内存中使用）。
+	// HMAC-SHA256 signing secret bytes.
+	Secret []byte
+	// 幂等事件 ID（写入 X-Indexer-Event-Id 请求头）。
+	// Idempotent event identifier header value.
 	EventID string
 }
 
 // DeliveryResult 记录一次投递（含重试）后的尝试次数、最后 HTTP 状态码与错误。
 // DeliveryResult summarizes the attempts, final HTTP status code, and error of a dispatch call.
 type DeliveryResult struct {
-	Attempts   int
+	// 本次调用累计尝试次数。
+	// Total HTTP attempts made.
+	Attempts int
+	// 最后一次收到的 HTTP 状态码（网络失败为 0）。
+	// Last HTTP status code (0 on network error).
 	StatusCode int
-	Err        error
+	// 最终错误（成功时为 nil）。
+	// Final error (nil on success).
+	Err error
 }
 
 // Dispatcher 负责使用 HMAC-SHA256 签名并按指数退避策略投递 Webhook JSON 载荷。
 // Dispatcher signs JSON payloads with HMAC-SHA256 and delivers them with exponential backoff retries.
 type Dispatcher struct {
+	// 底层 HTTP 客户端（含超时设置）。
+	// Shared HTTP client.
 	client *http.Client
-	retry  RetryConfig
+	// 退避重试配置。
+	// Backoff retry policy.
+	retry RetryConfig
 }
 
 // NewDispatcher 创建 Webhook 投递器实例。

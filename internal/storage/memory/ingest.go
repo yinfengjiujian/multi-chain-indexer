@@ -47,23 +47,55 @@ type networkCursor struct {
 // IngestMemoryStore 提供与 IngestPostgresStore 同语义的 V2 多链内存存储实现。
 // IngestMemoryStore provides an in-memory V2 multi-chain store matching IngestPostgresStore semantics.
 type IngestMemoryStore struct {
-	mu           sync.RWMutex
-	nextNetID    uint64
-	nextRowID    int64
-	networks     map[string]networkMeta
-	tasks        map[string]model.TaskSpec
-	blocks       map[ingestBlockKey]model.RawBlock
-	netCursors   map[uint64]networkCursor
-	taskCursors  map[string]networkCursor
-	tokens       map[string]model.TokenMeta
-	transfers    map[ingestTransferKey]model.StoredTransfer
+	// 读写锁，保护全部内存表并发访问安全。
+	// Read-write mutex guarding all in-memory maps and slices.
+	mu sync.RWMutex
+	// 自增网络 ID 计数器。
+	// Next surrogate chain_network ID.
+	nextNetID uint64
+	// 自增转账行 ID 计数器（Keyset 游标第二键）。
+	// Next monotonic transfer row ID.
+	nextRowID int64
+	// 网络名 -> 网络身份元数据映射。
+	// Registered networks indexed by network key.
+	networks map[string]networkMeta
+	// "netID:taskKey" -> 任务配置快照映射。
+	// Synced task specs keyed by "netID:taskKey".
+	tasks map[string]model.TaskSpec
+	// (netID, height) -> 规范区块摘要映射。
+	// Canonical blocks keyed by (netID, height).
+	blocks map[ingestBlockKey]model.RawBlock
+	// netID -> 全链最新共同游标。
+	// Network-level tip cursors.
+	netCursors map[uint64]networkCursor
+	// "netID:taskKey" -> 任务独立游标。
+	// Per-task cursors keyed by "netID:taskKey".
+	taskCursors map[string]networkCursor
+	// "netID:tokenAddr" -> 代币元信息缓存。
+	// Token metadata keyed by "netID:tokenAddr".
+	tokens map[string]model.TokenMeta
+	// 唯一键 -> 已落库转账记录（幂等去重）。
+	// Deduplicated transfers indexed by composite key.
+	transfers map[ingestTransferKey]model.StoredTransfer
+	// 按写入顺序保存的转账记录切片（供查询过滤与排序）。
+	// Ordered slice of stored transfers for queries.
 	transferRows []model.StoredTransfer
 
+	// 管理后台记录（监听地址 / Webhook / 死信）自增 ID。
+	// Next ID for admin records.
 	nextAdminID int64
-	watched     []model.WatchedAddress
-	endpoints   []model.WebhookEndpoint
-	deliveries  []model.WebhookDelivery
-	failedEvts  []model.FailedEvent
+	// 内存监听地址表。
+	// In-memory watched_address rows.
+	watched []model.WatchedAddress
+	// 内存 Webhook 端点表。
+	// In-memory webhook_endpoint rows.
+	endpoints []model.WebhookEndpoint
+	// 内存 Webhook 投递记录表。
+	// In-memory webhook_delivery rows.
+	deliveries []model.WebhookDelivery
+	// 内存死信队列表。
+	// In-memory failed_events rows.
+	failedEvts []model.FailedEvent
 }
 
 // networkMeta 存储已注册网络身份，用于 EnsureNetwork 防混库校验。

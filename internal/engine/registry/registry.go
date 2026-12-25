@@ -17,7 +17,11 @@ type ChainFactory func(rawCfg json.RawMessage) (ports.ChainAdapter, error)
 // ChainRegistry 维护 chain_type 到 ChainFactory 的编译期静态注册表。
 // ChainRegistry maintains a compile-time static registry mapping chain types to ChainFactory functions.
 type ChainRegistry struct {
-	mu        sync.RWMutex
+	// 读写锁，保证并发注册与查找工厂线程安全。
+	// Read-write mutex protecting the factory map.
+	mu sync.RWMutex
+	// 链家族类型到适配器工厂函数的映射表。
+	// Map of chain type to adapter factory function.
 	factories map[model.ChainType]ChainFactory
 }
 
@@ -64,7 +68,11 @@ type ScopeFactory func(params json.RawMessage) (ports.Scope, error)
 // ScopeRegistry 维护 scope_name 到 ScopeFactory 的编译期静态注册表。
 // ScopeRegistry maintains a compile-time static registry mapping scope names to ScopeFactory functions.
 type ScopeRegistry struct {
-	mu        sync.RWMutex
+	// 读写锁，保护工厂映射表并发访问安全。
+	// Read-write mutex protecting the factory map.
+	mu sync.RWMutex
+	// Scope 名称到工厂函数的映射表。
+	// Map of scope name to factory function.
 	factories map[string]ScopeFactory
 }
 
@@ -107,15 +115,25 @@ func (r *ScopeRegistry) Build(name string, params json.RawMessage) (ports.Scope,
 // decoderKey 以 (chainType, name, version) 三元组唯一标识一个解释器实现。
 // decoderKey uniquely identifies a decoder implementation by (chainType, name, version).
 type decoderKey struct {
+	// 所属链家族类型（evm / tron / solana）。
+	// Chain family identifier.
 	chainType model.ChainType
-	name      string
-	version   string
+	// 解码器名称（如 erc20_transfer）。
+	// Decoder name.
+	name string
+	// 解码器版本号（如 v1）。
+	// Decoder version string.
+	version string
 }
 
 // DecoderRegistry 维护带版本区分的 Decoder 编译期静态注册表。
 // DecoderRegistry maintains a versioned compile-time static registry of Decoder implementations.
 type DecoderRegistry struct {
-	mu       sync.RWMutex
+	// 读写锁，保护解码器映射表并发安全。
+	// Read-write mutex protecting the decoder map.
+	mu sync.RWMutex
+	// (chainType, name, version) 到 Decoder 实例的映射表。
+	// Map of versioned decoder keys to instances.
 	decoders map[decoderKey]ports.Decoder
 }
 

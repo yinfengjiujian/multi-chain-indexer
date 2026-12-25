@@ -39,15 +39,23 @@ type nativeTxReader interface {
 // Options 配置 EVM 扫描器的网络 ID 与单次批量拉头上限。
 // Options configures the network identifier and header batch chunk size for EVMScanner.
 type Options struct {
-	ChainNetworkID  uint64
+	// 所属链网络 ID（用于给原始区块与事件统一盖章）。
+	// Owning chain network ID stamped onto raw blocks and events.
+	ChainNetworkID uint64
+	// 单次批量拉取区块头/完整区块的分片上限。
+	// Max blocks fetched per batch chunk.
 	HeaderBatchSize uint64
 }
 
 // EVMScanner 实现按批量拉头与遇超限自动二分拆批的 EVM 原始数据采集器。
 // EVMScanner fetches EVM raw blocks in batches and recursively bisects log queries on ErrRangeTooLarge.
 type EVMScanner struct {
+	// 底层最小 RPC 读取接口（方便单测注入假实现）。
+	// Minimal RPC reader interface for easy testing.
 	reader rpcReader
-	opts   Options
+	// 扫描器参数配置。
+	// Scanner options.
+	opts Options
 }
 
 // NewEVMScanner 创建 EVMScanner 实例。

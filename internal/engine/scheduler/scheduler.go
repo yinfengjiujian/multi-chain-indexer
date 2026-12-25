@@ -11,18 +11,32 @@ import (
 // Worker 描述单条链网络在 Scheduler 中的独立运行单元（彼此隔离，互不阻塞）。
 // Worker represents a single chain network loop managed independently by the Scheduler.
 type Worker struct {
-	Network      string
+	// 链网络标识（如 ethereum-sepolia），用于日志追踪。
+	// Chain network key used in logs.
+	Network string
+	// 追平安全头后的轮询间隔时间。
+	// Polling interval when caught up to the safe head.
 	PollInterval time.Duration
-	SyncOnce     func(ctx context.Context) (uint64, error)
-	OnSynced     func(blocks uint64)
-	OnError      func(err error)
+	// 单轮采集回调，返回本轮新提交的区块数与错误。
+	// Single sync iteration callback returning ingested block count and error.
+	SyncOnce func(ctx context.Context) (uint64, error)
+	// 本轮成功提交新区块后的指标回调（可选）。
+	// Optional metrics hook invoked after blocks are committed.
+	OnSynced func(blocks uint64)
+	// 本轮同步报错后的指标回调（可选）。
+	// Optional metrics hook invoked on sync failure.
+	OnError func(err error)
 }
 
 // Scheduler 负责并发启动多条链的 Worker 协程，并在收到退出信号时统一优雅停机。
 // Scheduler runs multiple chain workers concurrently and coordinates graceful shutdown on context cancellation.
 type Scheduler struct {
+	// 所有待并发调度的链 Worker 列表。
+	// Chain workers managed by this Scheduler.
 	workers []Worker
-	log     *slog.Logger
+	// 结构化日志记录器。
+	// Structured logger instance.
+	log *slog.Logger
 }
 
 // New 校验并创建多链并发 Scheduler 实例。

@@ -21,9 +21,17 @@ const (
 // NativeTransferPayload 封装 EVM 交易外层原生 ETH 转账所需字段（作为 model.RawEvent.Payload）。
 // NativeTransferPayload holds outer EVM native transfer fields attached to model.RawEvent.Payload.
 type NativeTransferPayload struct {
-	From    string
-	To      string
-	Value   *big.Int
+	// 交易发起方地址（小写 0x...）。
+	// Sender address.
+	From string
+	// 交易接收方地址（小写 0x...，非合约创建）。
+	// Recipient address.
+	To string
+	// 原生币转账金额（wei 最小单位大整数）。
+	// Native transfer amount in wei.
+	Value *big.Int
+	// Receipt 执行是否成功（status == "0x1"）。
+	// Whether receipt status succeeded.
 	Success bool
 }
 
