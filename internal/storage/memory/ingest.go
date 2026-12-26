@@ -220,6 +220,7 @@ func (m *IngestMemoryStore) saveBatch(chainNetworkID uint64, blocks []model.RawB
 		m.netCursors[chainNetworkID] = cur
 	}
 
+	chainType := m.chainTypeByIDLocked(chainNetworkID)
 	var insertedCount uint64
 	source := "live"
 	if !updateCursor {
@@ -261,7 +262,7 @@ func (m *IngestMemoryStore) saveBatch(chainNetworkID uint64, blocks []model.RawB
 			if _, ok := m.tokens[tkKey]; !ok {
 				m.tokens[tkKey] = model.TokenMeta{
 					ContractAddress: cp.TokenAddress,
-					TokenType:       memoryTokenType(cp.TransferType),
+					TokenType:       memoryTokenType(chainType, cp.TransferType),
 				}
 			}
 
@@ -571,16 +572,37 @@ func tokenMapKey(chainNetworkID uint64, addr string) string {
 	return fmt.Sprintf("%d:%s", chainNetworkID, strings.TrimSpace(addr))
 }
 
-// memoryTokenType 将统一转账类型映射为与 chain_token.token_type 一致的标签。
-// memoryTokenType maps model.TransferType to chain_token.token_type strings.
-func memoryTokenType(t model.TransferType) string {
+// chainTypeByIDLocked 在持有锁时按 chainNetworkID 查找链家族类型。
+// chainTypeByIDLocked resolves the ChainType for chainNetworkID while holding m.mu.
+func (m *IngestMemoryStore) chainTypeByIDLocked(chainNetworkID uint64) model.ChainType {
+	for _, meta := range m.networks {
+		if meta.id == chainNetworkID {
+			return meta.identity.ChainType
+		}
+	}
+	return model.ChainTypeEVM
+}
+
+// memoryTokenType 按链家族与统一转账类型映射为与 chain_token.token_type 一致的标签（区分 ERC20 / TRC20 / SPL）。
+// memoryTokenType maps (chainType, TransferType) to chain_token.token_type strings.
+func memoryTokenType(chainType model.ChainType, t model.TransferType) string {
 	switch t {
 	case model.TransferTypeNative:
 		return "NATIVE"
 	case model.TransferTypeNFT:
+		if chainType == model.ChainTypeTRON {
+			return "TRC721"
+		}
 		return "ERC721"
 	default:
-		return "ERC20"
+		switch chainType {
+		case model.ChainTypeTRON:
+			return "TRC20"
+		case model.ChainTypeSolana:
+			return "SPL"
+		default:
+			return "ERC20"
+		}
 	}
 }
 

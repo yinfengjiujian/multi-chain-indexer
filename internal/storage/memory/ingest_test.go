@@ -203,4 +203,36 @@ func TestIngestMemoryStoreIdempotencyKeysetAndRollback(t *testing.T) {
 	if len(deliveries) != 1 || deliveries[0].EndpointName != "hook-transfer" || deliveries[0].EventID != "1:0xwatch_tx:2" {
 		t.Fatalf("expected 1 webhook delivery for hook-transfer, got %+v", deliveries)
 	}
+
+	// 验证波场 TRC-20 代币占位标签与 EVM 区分（写入 token_type == "TRC20"）。
+	// Verify TRON token placeholders are classified as TRC20 rather than ERC20.
+	tronNetID, err := st.EnsureNetwork(ctx, model.NetworkIdentity{
+		ChainType: model.ChainTypeTRON, Network: "tron-nile", NativeChainID: "0xcd8690dc",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveIngestBatch(ctx, tronNetID, []model.RawBlock{{ChainNetworkID: tronNetID, ChainType: model.ChainTypeTRON, Height: 70, Hash: "h70"}}, []model.TaskCommit{{
+		TaskKey: "nile_trc20_all", LastBlock: 70, LastHash: "h70",
+		Records: []model.DecodedRecord{{
+			Kind: "trc20_transfer",
+			Transfer: &model.DecodedTransfer{
+				ChainNetworkID: tronNetID, BlockHeight: 70, TxHash: "tron_tx1", EventIndex: "0",
+				TokenAddress: "TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf", FromAddress: "TFrom", ToAddress: "TTo",
+				Amount: big.NewInt(1000000), TransferType: model.TransferTypeToken,
+			},
+		}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	tronPending, err := st.ListPendingTokens(ctx, tronNetID, 10)
+	if err != nil || len(tronPending) != 1 || tronPending[0] != "TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf" {
+		t.Fatalf("expected pending TRC20 token to be listed, got %v err=%v", tronPending, err)
+	}
+	if gotType := memoryTokenType(model.ChainTypeTRON, model.TransferTypeToken); gotType != "TRC20" {
+		t.Fatalf("expected TRC20, got %q", gotType)
+	}
+	if gotType := memoryTokenType(model.ChainTypeSolana, model.TransferTypeToken); gotType != "SPL" {
+		t.Fatalf("expected SPL, got %q", gotType)
+	}
 }

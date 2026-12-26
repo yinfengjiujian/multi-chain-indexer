@@ -245,8 +245,16 @@ func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint
 	// Always roll back on early return; Rollback is a no-op after a successful Commit.
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// 1) 写入规范区块并缓存 “高度 -> block_id” 映射，供下方交易/转账关联外键。
-	// 1) Upsert canonical blocks and cache height -> block_id for foreign keys below.
+	// 1) 读取本链家族类型（用于准确区分 ERC20 / TRC20 / SPL 等 token_type 标签）。
+	// 1) Load chain family type once per batch to classify token_type accurately (ERC20 / TRC20 / SPL).
+	var chainTypeStr string
+	if err := tx.QueryRow(ctx, `SELECT chain_type FROM chain_network WHERE id = $1`, int64(chainNetworkID)).Scan(&chainTypeStr); err != nil {
+		return 0, fmt.Errorf("load chain_type for network %d: %w", chainNetworkID, err)
+	}
+	chainType := model.ChainType(chainTypeStr)
+
+	// 2) 写入规范区块并缓存 “高度 -> block_id” 映射，供下方交易/转账关联外键。
+	// 2) Upsert canonical blocks and cache height -> block_id for foreign keys below.
 	blockIDByHeight := make(map[uint64]int64, len(blocks))
 	for _, b := range blocks {
 		var blockID int64
@@ -305,15 +313,16 @@ func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint
 				return 0, fmt.Errorf("upsert chain_transaction %s: %w", tr.TxHash, err)
 			}
 
-			// 幂等写入/获取 chain_token.id（相同网络+合约地址唯一）。
-			// Idempotently upsert chain_token and retrieve its ID.
+			// 幂等写入/获取 chain_token.id（相同网络+合约地址唯一；按链家族准确标记 ERC20 / TRC20 / SPL）。
+			// Idempotently upsert chain_token and classify token_type by chain family.
 			var tokenID int64
 			if err := tx.QueryRow(ctx,
 				`INSERT INTO chain_token (chain_network_id, contract_address, token_type)
 				 VALUES ($1, $2, $3)
-				 ON CONFLICT (chain_network_id, contract_address) DO UPDATE SET updated_at = NOW()
+				 ON CONFLICT (chain_network_id, contract_address) DO UPDATE
+				 SET token_type = EXCLUDED.token_type, updated_at = NOW()
 				 RETURNING id`,
-				int64(chainNetworkID), tr.TokenAddress, tokenTypeFromTransfer(tr.TransferType),
+				int64(chainNetworkID), tr.TokenAddress, tokenTypeFromTransfer(chainType, tr.TransferType),
 			).Scan(&tokenID); err != nil {
 				return 0, fmt.Errorf("upsert chain_token %s: %w", tr.TokenAddress, err)
 			}
@@ -797,15 +806,25 @@ func (p *IngestPostgresStore) Close() error {
 	return nil
 }
 
-// tokenTypeFromTransfer 将统一转账类型映射为 chain_token.token_type 标识。
-// tokenTypeFromTransfer maps model.TransferType to chain_token.token_type.
-func tokenTypeFromTransfer(t model.TransferType) string {
+// tokenTypeFromTransfer 按链家族与统一转账类型映射为 chain_token.token_type 标识（区分 ERC20 / TRC20 / SPL）。
+// tokenTypeFromTransfer maps (chainType, TransferType) to chain_token.token_type (ERC20 / TRC20 / SPL).
+func tokenTypeFromTransfer(chainType model.ChainType, t model.TransferType) string {
 	switch t {
 	case model.TransferTypeNative:
 		return "NATIVE"
 	case model.TransferTypeNFT:
+		if chainType == model.ChainTypeTRON {
+			return "TRC721"
+		}
 		return "ERC721"
 	default:
-		return "ERC20"
+		switch chainType {
+		case model.ChainTypeTRON:
+			return "TRC20"
+		case model.ChainTypeSolana:
+			return "SPL"
+		default:
+			return "ERC20"
+		}
 	}
 }
