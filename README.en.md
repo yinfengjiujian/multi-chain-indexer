@@ -13,7 +13,7 @@ An extensible **multi-chain indexing platform in Go** using **`go-ethereum` and 
 - **Phase 1 (EVM Sepolia Vertical Slice) complete — all legacy V1 code removed**:
   - `internal/config/yaml.go`: Layered YAML loading (`configs/config.yaml` → `configs/{test|production}.yaml`), `${ENV_VAR}` expansion, and fail-fast validation.
   - `internal/core/{model,ports,errors}`: Chain-agnostic models, `IngestStore` / `QueryStore` / `ChainAdapter` / `Scope` / `Decoder` contracts, and 6 sentinel errors.
-  - `internal/engine/{registry,scope,runner,scheduler,backfill}`: Static registries, 4 built-in scopes (`full`/`contract`/`address`/`composite` + incremental `AddressScope` reloader), single-fetch multi-task fan-out `Ingestor`, `ErrReorgTooDeep` guard, concurrent fault-isolated multi-chain `Scheduler`, and dual-mode historical `backfill.Worker` (`rpc_range` + `alchemy`, never mutating `indexer_cursor`).
+  - `internal/engine/{registry,scope,runner,scheduler,backfill}`: Static registries, 4 built-in scopes (`full`/`contract`/`address`/`composite` + incremental `AddressScope` reloader), single-fetch multi-task fan-out `Ingestor`, `ErrReorgTooDeep` guard, concurrent fault-isolated multi-chain `Scheduler`, and chain-agnostic `backfill.Worker` with pluggable `HistoryProviderRegistry` (`rpc_range` + `alchemy`, extensible to `trongrid`/`helius`, auto-deduplicating across tasks without mutating `indexer_cursor`).
   - `internal/chains/evm/{client,planner,scanner,decoder,mapper,finality,tokenmeta,blocktime,alchemy}`: Error classification & backoff retries, batched headers, on-demand native ETH scanning, range bisection, `erc20_transfer@v1` / `erc721_transfer@v1` / `native_transfer@v1` decoders, query plan merging, `finalized` head support, reorg depth guard, ERC-20 metadata resolver + enrichment worker (`tokenmeta`), binary-search timestamp-to-block resolver (`blocktime`), and rate-limited Alchemy history client (`alchemy`).
   - `internal/storage/{postgres,memory}` + `migrations/{001_init_core,002_platform_tables,003_backfill_jobs}.sql`: 7 core tables + 4 platform tables + `backfill_job` table (Chinese DB comments, `ON DELETE CASCADE`, `NUMERIC(78,0)`, keyset indexes, advisory lock, `EnsureNetwork`, `SyncTasks`, `AdminStore`, and `BackfillStore`).
   - `internal/webhook/`: HMAC-SHA256 signing (`X-Indexer-Signature`), exponential backoff dispatcher, and DB-backed retry worker wired into graceful shutdown.
@@ -123,6 +123,12 @@ docker compose config -q
 
 - `ALCHEMY_SEPOLIA_RPC_URL`: Sepolia full-history backfill endpoint (leave empty to disable Alchemy mode).
 - `ALCHEMY_MAINNET_RPC_URL`: Ethereum Mainnet full-history backfill endpoint (strictly isolated per network, no generic fallback).
+
+### Automatic Cross-Task Backfill Deduplication
+
+`SaveBackfillBatch` automatically skips transfers already persisted by any live task while preserving `task_key` for traceability:
+- **Standard logs & native sends (RPC range & Alchemy `external`/`erc20`/`erc721`)**: Alchemy `uniqueId` is normalized to the canonical `logIndex` or `"tx"`, deduplicated by `(chain_network_id, transaction_id, event_index)`.
+- **Non-log traces (`alc:` prefix, e.g. `internal`)**: deduplicated by `(chain_network_id, transaction_id, token_id, from_address, to_address, amount, transfer_type)`.
 
 ---
 

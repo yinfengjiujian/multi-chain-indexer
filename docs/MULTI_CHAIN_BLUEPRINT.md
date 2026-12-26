@@ -655,7 +655,8 @@ flowchart TD
 - [x] **Step 13b**：补齐 EVM 闭环能力：原生 ETH 按需扫描（`BatchNativeTxEvents` + `EVMScanner`）、ERC-20 元信息解析与 API/Vue `BigInt` 可读展示（`evm/tokenmeta`）、平台扩展表（`002_platform_tables.sql`：`watched_address` / `webhook_endpoint` / `webhook_delivery` / `failed_events`）、`AddressScope` 增量热加载器与 `internal/webhook` HMAC-SHA256 重试投递器
 - [x] **Step 13c**：后台 Worker（`tokenmeta.Worker`、`AddressReloader`、`webhook.Worker`）接入 `cmd/indexer/main.go` 并支持 `ctx` 优雅退出；新增 `-tags=live` 验收测试并通过 **Sepolia 原生 ETH + 真实代币元信息回填** 与 **Ethereum Mainnet（`chain_id=1`）只读短窗口验收**（修复合并计划擦除合约白名单与原生事件 `ChainNetworkID=0` 两个实链缺陷）
 - [x] **Step 13d**：新增管理后台可视化 CRUD（`ports.AdminStore` + `/watched-addresses`、`/webhooks`、`/dlq` 页面），并将 `cmd/indexer/main.go` 拆分为 `main.go`（39 行）、`bootstrap.go`、`workers.go`、`adapters.go`；全仓库核心结构体补齐中英双语字段注释
-- [x] **Step 13e**：新增双模式独立历史回填（`003_backfill_jobs.sql`、`internal/chains/evm/blocktime` 时间戳二分查找、`internal/chains/evm/alchemy` 限速客户端、`internal/engine/backfill` Worker、`SaveBackfillBatch` 不触碰 `indexer_cursor`、API `/api/v1/backfill-*` 及独立页面 `/backfill/rpc`、`/backfill/alchemy`）
+- [x] **Step 13e**：新增双模式独立历史回填（`003_backfill_jobs.sql`、`internal/chains/evm/blocktime`、`internal/chains/evm/alchemy`、`internal/engine/backfill` Worker、API `/api/v1/backfill-*` 及独立页面 `/backfill/rpc`、`/backfill/alchemy`）
+- [x] **Step 13f**：回填升级为**多链插件化 + 跨任务自动去重**：新增 `HistoryProvider` / `HistoryProviderRegistry`（`provider.go`，预留 TRON `trongrid` / Solana `helius`）、Alchemy `canonicalEventIndex` 归一化（`"tx"` / 真实 `logIndex`）、`SaveBackfillBatch` 跨 `task_key` 自动查重（规范事件按 `(net, tx, event_index)`、`alc:` 按业务五元组兜底）、严格区分 `ALCHEMY_SEPOLIA_RPC_URL` / `ALCHEMY_MAINNET_RPC_URL`，前端按 `chainType` 动态切换资产选项
 - [ ] **Step 14**：进入 Stage 5（TRON Nile 测试网适配）
 
 ---
