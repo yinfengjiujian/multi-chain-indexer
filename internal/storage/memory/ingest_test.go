@@ -120,8 +120,19 @@ func TestIngestMemoryStoreIdempotencyKeysetAndRollback(t *testing.T) {
 			},
 		}},
 	}}
-	if err := st.SaveBackfillBatch(ctx, netID, blocks[:1], alcBackfill); err != nil {
+	inserted, err := st.SaveBackfillBatch(ctx, netID, blocks[:1], alcBackfill)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if inserted != 1 {
+		t.Fatalf("expected 1 inserted row from alcBackfill, got %d", inserted)
+	}
+	dupInserted, err := st.SaveBackfillBatch(ctx, netID, blocks[:1], alcBackfill)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dupInserted != 0 {
+		t.Fatalf("expected 0 inserted rows on duplicate backfill, got %d", dupInserted)
 	}
 	liveAfter := []model.TaskCommit{{
 		TaskKey: "erc20_all", LastBlock: 10, LastHash: "0xh10",
@@ -149,5 +160,47 @@ func TestIngestMemoryStoreIdempotencyKeysetAndRollback(t *testing.T) {
 	}
 	if revCount != 1 {
 		t.Fatalf("expected exactly 1 row for 0xrev across backfill->live, got %d", revCount)
+	}
+
+	// 验证命中监听地址时自动入队 webhook_delivery（跳过未订阅 transfer 的端点与重复交易）。
+	// Verify watched_address hits auto-enqueue webhook deliveries while skipping unsubscribed endpoints and duplicates.
+	if _, err := st.CreateWatchedAddress(ctx, netID, "0xWatchMe", "vip", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateWebhookEndpoint(ctx, model.WebhookEndpoint{
+		ChainNetworkID: netID, Name: "hook-transfer", URL: "https://example.com/hook", Events: []string{"transfer"}, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateWebhookEndpoint(ctx, model.WebhookEndpoint{
+		ChainNetworkID: netID, Name: "hook-reorg-only", URL: "https://example.com/reorg", Events: []string{"reorg"}, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hitBatch := []model.TaskCommit{{
+		TaskKey: "erc20_all", LastBlock: 10, LastHash: "0xh10",
+		Records: []model.DecodedRecord{{
+			Kind: "erc20_transfer",
+			Transfer: &model.DecodedTransfer{
+				ChainNetworkID: netID, BlockHeight: 10, TxHash: "0xwatch_tx", EventIndex: "2",
+				TokenAddress: "0xtok", FromAddress: "0xother", ToAddress: "0xwatchme", Amount: big.NewInt(99),
+				TransferType: model.TransferTypeToken, DecoderName: "erc20_transfer", DecoderVersion: "v1",
+			},
+		}},
+	}}
+	if err := st.SaveIngestBatch(ctx, netID, blocks[:1], hitBatch); err != nil {
+		t.Fatal(err)
+	}
+	// 再次写入同笔交易不得重复入队。
+	// Re-ingesting the same transfer must not enqueue duplicate deliveries.
+	if _, err := st.SaveBackfillBatch(ctx, netID, blocks[:1], hitBatch); err != nil {
+		t.Fatal(err)
+	}
+	deliveries, err := st.ListWebhookDeliveries(ctx, netID, "pending", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deliveries) != 1 || deliveries[0].EndpointName != "hook-transfer" || deliveries[0].EventID != "1:0xwatch_tx:2" {
+		t.Fatalf("expected 1 webhook delivery for hook-transfer, got %+v", deliveries)
 	}
 }

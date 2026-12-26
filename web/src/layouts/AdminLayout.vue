@@ -20,6 +20,7 @@ const navItems = [
   { to: '/backfill/alchemy', label: '补历史 (Alchemy)', icon: '⚡' },
   { to: '/webhooks', label: 'Webhook 管理', icon: '🔔' },
   { to: '/dlq', label: '死信队列', icon: '🧯' },
+  { to: '/sync-gaps', label: '同步缺口', icon: '🩹' },
   { to: '/wallet', label: '钱包演示', icon: '🦊' },
 ]
 

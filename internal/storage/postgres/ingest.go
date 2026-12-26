@@ -222,23 +222,24 @@ func (p *IngestPostgresStore) GetRawBlock(ctx context.Context, chainNetworkID ui
 // SaveIngestBatch 在单个 PostgreSQL 事务内幂等写入区块、最小交易/代币记录、转账记录与任务游标。
 // SaveIngestBatch atomically and idempotently persists blocks, tx/token rows, decoded transfers, and task cursors.
 func (p *IngestPostgresStore) SaveIngestBatch(ctx context.Context, chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit) error {
-	return p.saveBatch(ctx, chainNetworkID, blocks, commits, true)
+	_, err := p.saveBatch(ctx, chainNetworkID, blocks, commits, true)
+	return err
 }
 
-// SaveBackfillBatch 在单事务内幂等写入历史回填记录，但绝不推进主游标 indexer_cursor。
-// SaveBackfillBatch atomically persists backfill rows without modifying indexer_cursor.
-func (p *IngestPostgresStore) SaveBackfillBatch(ctx context.Context, chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit) error {
+// SaveBackfillBatch 在单事务内幂等写入历史回填记录并返回真实新增条数，绝不推进主游标 indexer_cursor。
+// SaveBackfillBatch atomically persists backfill rows and returns inserted row count without modifying indexer_cursor.
+func (p *IngestPostgresStore) SaveBackfillBatch(ctx context.Context, chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit) (uint64, error) {
 	return p.saveBatch(ctx, chainNetworkID, blocks, commits, false)
 }
 
-// saveBatch 共用原子幂等落库逻辑，由 updateCursor 控制是否更新 indexer_cursor。
-// saveBatch shares atomic idempotent persistence logic, updating indexer_cursor only when updateCursor is true.
-func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit, updateCursor bool) error {
+// saveBatch 共用原子幂等落库逻辑，由 updateCursor 控制是否更新 indexer_cursor，返回真实新增转账条数。
+// saveBatch shares atomic idempotent persistence logic, updating indexer_cursor only when updateCursor is true and returning inserted row count.
+func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit, updateCursor bool) (uint64, error) {
 	// 开启数据库事务（类似 Java @Transactional）。
 	// Begin a database transaction (analogous to Spring @Transactional).
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	// defer 兜底回滚：中途任何一步报错返回都会自动 ROLLBACK；若 Commit 已成功则是空操作。
 	// Always roll back on early return; Rollback is a no-op after a successful Commit.
@@ -257,13 +258,22 @@ func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint
 			 RETURNING id`,
 			int64(chainNetworkID), int64(b.Height), b.Hash, b.ParentHash, int64(b.Timestamp), string(b.Finality),
 		).Scan(&blockID); err != nil {
-			return fmt.Errorf("upsert chain_block %d: %w", b.Height, err)
+			return 0, fmt.Errorf("upsert chain_block %d: %w", b.Height, err)
 		}
 		blockIDByHeight[b.Height] = blockID
 	}
 
 	// 2) 遍历所有任务提交包，幂等写入交易、代币、转账记录与各自独立游标。
 	// 2) Persist transactions, tokens, transfers, and independent cursors for each task commit.
+	var insertedCount uint64
+	var watchHookLoaded bool
+	var watchedSet map[string]struct{}
+	var transferEndpoints []int64
+	source := "live"
+	if !updateCursor {
+		source = "backfill"
+	}
+
 	for _, c := range commits {
 		for _, rec := range c.Records {
 			tr := rec.Transfer
@@ -278,7 +288,7 @@ func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint
 					`SELECT id FROM chain_block WHERE chain_network_id = $1 AND block_number = $2 AND is_canonical = TRUE LIMIT 1`,
 					int64(chainNetworkID), int64(tr.BlockHeight),
 				).Scan(&blockID); err != nil {
-					return fmt.Errorf("resolve block_id for height %d: %w", tr.BlockHeight, err)
+					return 0, fmt.Errorf("resolve block_id for height %d: %w", tr.BlockHeight, err)
 				}
 			}
 
@@ -292,7 +302,7 @@ func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint
 				 RETURNING id`,
 				int64(chainNetworkID), blockID, int64(tr.BlockHeight), tr.TxHash, int32(tr.TxIndex),
 			).Scan(&txID); err != nil {
-				return fmt.Errorf("upsert chain_transaction %s: %w", tr.TxHash, err)
+				return 0, fmt.Errorf("upsert chain_transaction %s: %w", tr.TxHash, err)
 			}
 
 			// 幂等写入/获取 chain_token.id（相同网络+合约地址唯一）。
@@ -305,7 +315,7 @@ func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint
 				 RETURNING id`,
 				int64(chainNetworkID), tr.TokenAddress, tokenTypeFromTransfer(tr.TransferType),
 			).Scan(&tokenID); err != nil {
-				return fmt.Errorf("upsert chain_token %s: %w", tr.TokenAddress, err)
+				return 0, fmt.Errorf("upsert chain_token %s: %w", tr.TokenAddress, err)
 			}
 
 			// 使用十进制整数字符串写入 PostgreSQL NUMERIC(78,0)，避免 uint256 精度丢失。
@@ -332,7 +342,7 @@ func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint
 					 )`,
 					int64(chainNetworkID), txID, tokenID, tr.FromAddress, tr.ToAddress, amountStr, string(tr.TransferType),
 				).Scan(&exists); err != nil {
-					return fmt.Errorf("check global tuple dup %s#%s: %w", tr.TxHash, tr.EventIndex, err)
+					return 0, fmt.Errorf("check global tuple dup %s#%s: %w", tr.TxHash, tr.EventIndex, err)
 				}
 			} else {
 				if err := tx.QueryRow(ctx,
@@ -355,7 +365,7 @@ func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint
 					int64(chainNetworkID), txID, tr.EventIndex,
 					tokenID, tr.FromAddress, tr.ToAddress, amountStr, string(tr.TransferType),
 				).Scan(&exists); err != nil {
-					return fmt.Errorf("check global event dup %s#%s: %w", tr.TxHash, tr.EventIndex, err)
+					return 0, fmt.Errorf("check global event dup %s#%s: %w", tr.TxHash, tr.EventIndex, err)
 				}
 			}
 			if exists {
@@ -364,7 +374,7 @@ func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint
 
 			// 依赖数据库唯一索引（含 uidx_chain_transfer_canonical_event）+ ON CONFLICT DO NOTHING 兜底并发竞态。
 			// Rely on DB unique indexes (including uidx_chain_transfer_canonical_event) and ON CONFLICT DO NOTHING for race safety.
-			if _, err := tx.Exec(ctx,
+			tag, err := tx.Exec(ctx,
 				`INSERT INTO chain_transfer
 				 (chain_network_id, block_id, block_number, transaction_id, tx_hash, token_id, task_key,
 				  from_address, to_address, amount, transfer_type, event_index, decoder_name, decoder_version)
@@ -373,8 +383,31 @@ func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint
 				int64(chainNetworkID), blockID, int64(tr.BlockHeight), txID, tr.TxHash, tokenID, c.TaskKey,
 				tr.FromAddress, tr.ToAddress, amountStr, string(tr.TransferType), tr.EventIndex,
 				tr.DecoderName, tr.DecoderVersion,
-			); err != nil {
-				return fmt.Errorf("insert chain_transfer %s#%s: %w", tr.TxHash, tr.EventIndex, err)
+			)
+			if err != nil {
+				return 0, fmt.Errorf("insert chain_transfer %s#%s: %w", tr.TxHash, tr.EventIndex, err)
+			}
+			if tag.RowsAffected() == 0 {
+				continue
+			}
+			insertedCount++
+
+			// 仅对本次真正新入库的转账按需加载监听地址与 Webhook 端点，并在同一事务内自动入队。
+			// Lazily load enabled watched addresses and webhook endpoints, enqueueing deliveries atomically for new transfers.
+			if !watchHookLoaded {
+				watchHookLoaded = true
+				watchedSet, transferEndpoints, err = loadWatchedWebhookTargets(ctx, tx, chainNetworkID)
+				if err != nil {
+					return 0, err
+				}
+			}
+			if len(watchedSet) > 0 && len(transferEndpoints) > 0 {
+				matchedAddr := matchWatchedAddress(watchedSet, tr.FromAddress, tr.ToAddress)
+				if matchedAddr != "" {
+					if err := enqueueTransferWebhooks(ctx, tx, chainNetworkID, c.TaskKey, source, matchedAddr, amountStr, tr, transferEndpoints); err != nil {
+						return 0, err
+					}
+				}
 			}
 		}
 
@@ -390,14 +423,140 @@ func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint
 				     updated_at = NOW()`,
 				int64(chainNetworkID), c.TaskKey, int64(c.LastBlock), c.LastHash,
 			); err != nil {
-				return fmt.Errorf("update indexer_cursor %q: %w", c.TaskKey, err)
+				return 0, fmt.Errorf("update indexer_cursor %q: %w", c.TaskKey, err)
 			}
 		}
 	}
 
-	// 4) 提交事务，使区块、交易、代币、转账和游标对外部查询同时生效。
-	// 4) Commit atomically so all rows and cursor updates become visible together.
-	return tx.Commit(ctx)
+	// 4) 提交事务，使区块、交易、代币、转账、Webhook 投递任务和游标对外部查询同时生效。
+	// 4) Commit atomically so all rows, webhook deliveries, and cursor updates become visible together.
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return insertedCount, nil
+}
+
+// loadWatchedWebhookTargets 在事务内查询当前网络已启用的监听地址与订阅 transfer 的 Webhook 端点 ID。
+// loadWatchedWebhookTargets loads enabled watched addresses and transfer-subscribed webhook endpoint IDs within tx.
+func loadWatchedWebhookTargets(ctx context.Context, tx pgx.Tx, chainNetworkID uint64) (map[string]struct{}, []int64, error) {
+	addrRows, err := tx.Query(ctx,
+		`SELECT address FROM watched_address WHERE chain_network_id = $1 AND is_enabled = TRUE`,
+		int64(chainNetworkID),
+	)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load watched_address: %w", err)
+	}
+	watched := make(map[string]struct{})
+	for addrRows.Next() {
+		var addr string
+		if err := addrRows.Scan(&addr); err != nil {
+			addrRows.Close()
+			return nil, nil, fmt.Errorf("scan watched_address: %w", err)
+		}
+		if norm := normalizeAdminAddr(addr); norm != "" {
+			watched[norm] = struct{}{}
+		}
+	}
+	addrRows.Close()
+	if err := addrRows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate watched_address: %w", err)
+	}
+	if len(watched) == 0 {
+		return watched, nil, nil
+	}
+
+	// events 为空数组表示订阅全部事件，或包含 'transfer' 表示订阅转账事件。
+	// Empty events array subscribes to all events; otherwise require 'transfer'.
+	epRows, err := tx.Query(ctx,
+		`SELECT id FROM webhook_endpoint
+		 WHERE chain_network_id = $1
+		   AND is_enabled = TRUE
+		   AND (cardinality(events) = 0 OR 'transfer' = ANY(events))`,
+		int64(chainNetworkID),
+	)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load webhook_endpoint: %w", err)
+	}
+	var endpoints []int64
+	for epRows.Next() {
+		var id int64
+		if err := epRows.Scan(&id); err != nil {
+			epRows.Close()
+			return nil, nil, fmt.Errorf("scan webhook_endpoint: %w", err)
+		}
+		endpoints = append(endpoints, id)
+	}
+	epRows.Close()
+	if err := epRows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate webhook_endpoint: %w", err)
+	}
+	return watched, endpoints, nil
+}
+
+// matchWatchedAddress 判断转账的发送方或接收方是否命中启用中的监听地址集合。
+// matchWatchedAddress returns the first normalized address matching the watched set, or empty string.
+func matchWatchedAddress(watched map[string]struct{}, fromAddr, toAddr string) string {
+	if norm := normalizeAdminAddr(fromAddr); norm != "" {
+		if _, ok := watched[norm]; ok {
+			return norm
+		}
+	}
+	if norm := normalizeAdminAddr(toAddr); norm != "" {
+		if _, ok := watched[norm]; ok {
+			return norm
+		}
+	}
+	return ""
+}
+
+// enqueueTransferWebhooks 在同一数据库事务内为命中的转账幂等插入 pending 状态的 webhook_delivery 记录。
+// enqueueTransferWebhooks idempotently inserts pending webhook_delivery rows for a matched transfer within tx.
+func enqueueTransferWebhooks(
+	ctx context.Context,
+	tx pgx.Tx,
+	chainNetworkID uint64,
+	taskKey string,
+	source string,
+	matchedAddr string,
+	amountStr string,
+	tr *model.DecodedTransfer,
+	endpointIDs []int64,
+) error {
+	eventID := fmt.Sprintf("%d:%s:%s", chainNetworkID, tr.TxHash, tr.EventIndex)
+	payloadBytes, err := json.Marshal(map[string]any{
+		"eventType":      "transfer",
+		"eventId":        eventID,
+		"source":         source,
+		"chainNetworkId": chainNetworkID,
+		"taskKey":        taskKey,
+		"blockHeight":    tr.BlockHeight,
+		"txHash":         tr.TxHash,
+		"eventIndex":     tr.EventIndex,
+		"transferType":   string(tr.TransferType),
+		"tokenAddress":   tr.TokenAddress,
+		"fromAddress":    tr.FromAddress,
+		"toAddress":      tr.ToAddress,
+		"amount":         amountStr,
+		"matchedAddress": matchedAddr,
+		"decoderName":    tr.DecoderName,
+		"decoderVersion": tr.DecoderVersion,
+	})
+	if err != nil {
+		return fmt.Errorf("marshal webhook payload %s: %w", eventID, err)
+	}
+	for _, epID := range endpointIDs {
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO webhook_delivery (endpoint_id, chain_network_id, task_key, event_id, payload, status, updated_at)
+			 SELECT $1, $2, $3, $4, $5::jsonb, 'pending', NOW()
+			 WHERE NOT EXISTS (
+			     SELECT 1 FROM webhook_delivery WHERE endpoint_id = $1 AND event_id = $4
+			 )`,
+			epID, int64(chainNetworkID), taskKey, eventID, string(payloadBytes),
+		); err != nil {
+			return fmt.Errorf("enqueue webhook_delivery ep=%d event=%s: %w", epID, eventID, err)
+		}
+	}
+	return nil
 }
 
 // RollbackNetworkFrom 删除指定链网络高度 >= fromHeight 的区块（级联清理交易与转账）并回退游标。

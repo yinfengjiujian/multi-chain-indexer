@@ -27,7 +27,7 @@ type BackfillStore interface {
 	// CancelBackfillJob 将非终态任务标记为 cancelled。
 	// CancelBackfillJob marks a pending or running job as cancelled.
 	CancelBackfillJob(ctx context.Context, chainNetworkID uint64, id int64) error
-	// SaveBackfillBatch 在单事务内幂等写入区块/交易/代币/转账，但绝不修改主游标 indexer_cursor。
-	// SaveBackfillBatch atomically persists backfill records without touching indexer_cursor.
-	SaveBackfillBatch(ctx context.Context, chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit) error
+	// SaveBackfillBatch 在单事务内幂等写入区块/交易/代币/转账，返回真实新增转账条数（不含去重跳过），且绝不修改主游标 indexer_cursor。
+	// SaveBackfillBatch atomically persists backfill records and returns inserted transfer row count without touching indexer_cursor.
+	SaveBackfillBatch(ctx context.Context, chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit) (uint64, error)
 }

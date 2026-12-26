@@ -657,6 +657,7 @@ flowchart TD
 - [x] **Step 13d**：新增管理后台可视化 CRUD（`ports.AdminStore` + `/watched-addresses`、`/webhooks`、`/dlq` 页面），并将 `cmd/indexer/main.go` 拆分为 `main.go`（39 行）、`bootstrap.go`、`workers.go`、`adapters.go`；全仓库核心结构体补齐中英双语字段注释
 - [x] **Step 13e**：新增双模式独立历史回填（`003_backfill_jobs.sql`、`internal/chains/evm/blocktime`、`internal/chains/evm/alchemy`、`internal/engine/backfill` Worker、API `/api/v1/backfill-*` 及独立页面 `/backfill/rpc`、`/backfill/alchemy`）
 - [x] **Step 13f**：回填升级为**多链插件化 + 跨任务自动去重**：新增 `HistoryProvider` / `HistoryProviderRegistry`（`provider.go`，预留 TRON `trongrid` / Solana `helius`）、Alchemy `canonicalEventIndex` 归一化（`"tx"` / 真实 `logIndex`）、`SaveBackfillBatch` 跨 `task_key` 自动查重（规范事件按 `(net, tx, event_index)`、`alc:` 按业务五元组兜底）、严格区分 `ALCHEMY_SEPOLIA_RPC_URL` / `ALCHEMY_MAINNET_RPC_URL`，前端按 `chainType` 动态切换资产选项
+- [x] **Step 13g**：生产容错、全局防重与运维脚本加固：新增 `ErrHistoryPruned`（EIP-4444 `4444` 明确诊断与延长重试间隔）、`FailoverClient` 主备多 RPC 故障切换（`rpc_urls` 遇限流/超时/`4444`/`-32701` 自动切归档备节点）、`sync_gap` 表与双策略（`004_sync_gaps.sql`，`halt` / `skip_and_record` 相邻合并及 `/api/v1/sync-gaps` 接口）、修复 `bootstrap.go` 漏传 `StartBlock`、支持 `--mode=api` 挂载独立回填 Worker（专用 `backfill:<network>` 建议锁防与 `indexer` 双抢）、新增全局硬唯一索引 `005_transfer_global_unique.sql`（`uidx_chain_transfer_canonical_event`）与双向 `alc:` 五元组防重（实测 Sepolia 追块 410 块零缺口、跨地址回填零重复）、新增 `scripts/start-test.sh` / `scripts/start-prod.sh`
 - [ ] **Step 14**：进入 Stage 5（TRON Nile 测试网适配）
 
 ---

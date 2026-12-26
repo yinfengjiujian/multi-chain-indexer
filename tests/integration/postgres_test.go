@@ -339,18 +339,19 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 	if err != nil || claimed == nil || claimed.ID != bfJob.ID || claimed.Status != model.BackfillStatusRunning {
 		t.Fatalf("ClaimNextBackfillJob failed: %+v err=%v", claimed, err)
 	}
-	if err := st.SaveBackfillBatch(ctx, netID, blocks[:1], []model.TaskCommit{{
+	bfInserted, err := st.SaveBackfillBatch(ctx, netID, blocks[:1], []model.TaskCommit{{
 		TaskKey: "it_bf",
 		Records: []model.DecodedRecord{{Kind: "erc20_transfer", Transfer: &model.DecodedTransfer{
 			ChainNetworkID: netID, BlockHeight: 100, TxHash: "0xbf_tx", EventIndex: "9",
 			TokenAddress: "0xtok1", FromAddress: "0xabc", ToAddress: "0xdef", Amount: big.NewInt(77),
 			TransferType: model.TransferTypeToken, DecoderName: "erc20_transfer", DecoderVersion: "v1",
 		}}},
-	}}); err != nil {
-		t.Fatalf("SaveBackfillBatch failed: %v", err)
+	}})
+	if err != nil || bfInserted != 1 {
+		t.Fatalf("SaveBackfillBatch failed: inserted=%d err=%v", bfInserted, err)
 	}
 	if err := st.UpdateBackfillProgress(ctx, bfJob.ID, model.BackfillProgress{
-		Status: model.BackfillStatusCompleted, FromHeight: 100, ToHeight: 100, CurrentHeight: 100, ScannedDelta: 1, InsertedDelta: 1,
+		Status: model.BackfillStatusCompleted, FromHeight: 100, ToHeight: 100, CurrentHeight: 100, ScannedDelta: 1, InsertedDelta: bfInserted,
 	}); err != nil {
 		t.Fatalf("UpdateBackfillProgress failed: %v", err)
 	}
@@ -359,9 +360,9 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected completed backfill job: %+v err=%v", doneBF, err)
 	}
 
-	// 验证跨 task_key 自动去重：实时任务 it_erc20 已存 0xtx1#0，回填任务分别用规范序号和 alc: 五元组写入均必须被自动跳过。
-	// Verify cross-task backfill deduplication for both canonical event_index and alc: tuple matches.
-	if err := st.SaveBackfillBatch(ctx, netID, blocks[:1], []model.TaskCommit{{
+	// 验证跨 task_key 自动去重：实时任务 it_erc20 已存 0xtx1#0，回填任务分别用规范序号和 alc: 五元组写入均必须被自动跳过且返回 0。
+	// Verify cross-task backfill deduplication for both canonical event_index and alc: tuple matches returning 0 inserted rows.
+	dupInserted, err := st.SaveBackfillBatch(ctx, netID, blocks[:1], []model.TaskCommit{{
 		TaskKey: "it_bf_dup",
 		Records: []model.DecodedRecord{
 			{Kind: "erc20_transfer", Transfer: &model.DecodedTransfer{
@@ -375,8 +376,9 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 				TransferType: model.TransferTypeToken, DecoderName: "alchemy_erc20", DecoderVersion: "v1",
 			}},
 		},
-	}}); err != nil {
-		t.Fatalf("dedup SaveBackfillBatch failed: %v", err)
+	}})
+	if err != nil || dupInserted != 0 {
+		t.Fatalf("dedup SaveBackfillBatch failed: inserted=%d err=%v", dupInserted, err)
 	}
 	var dupCount int
 	if err := cleanupPool.QueryRow(ctx, `SELECT COUNT(*) FROM chain_transfer WHERE chain_network_id = $1 AND task_key = 'it_bf_dup'`, int64(netID)).Scan(&dupCount); err != nil || dupCount != 0 {
@@ -403,7 +405,7 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 
 	// 12. 验证全局防重：先回填 alc: 后实时扫（不同 task_key + 规范序号）仍跳过，且数据库硬唯一索引兜底拦截并发双写。
 	// 12. Verify global bidirectional dedup (backfill->live) and DB-level unique index enforcement across task keys.
-	if err := st.SaveBackfillBatch(ctx, netID, blocks[:1], []model.TaskCommit{{
+	revInserted, err := st.SaveBackfillBatch(ctx, netID, blocks[:1], []model.TaskCommit{{
 		TaskKey: "it_bf_first",
 		Records: []model.DecodedRecord{{
 			Kind: "alchemy_erc20",
@@ -413,8 +415,62 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 				TransferType: model.TransferTypeToken, DecoderName: "alchemy_erc20", DecoderVersion: "v1",
 			},
 		}},
-	}}); err != nil {
-		t.Fatalf("reverse backfill failed: %v", err)
+	}})
+	if err != nil || revInserted != 1 {
+		t.Fatalf("reverse backfill failed: inserted=%d err=%v", revInserted, err)
+	}
+
+	// 13. 验证命中启用中的 watched_address 自动在同一事务内写入 webhook_delivery（跳过未订阅端点和重复转账）。
+	// 13. Verify watched_address hits atomically enqueue webhook_delivery rows while skipping unsubscribed endpoints and duplicates.
+	if _, err := st.CreateWatchedAddress(ctx, netID, "0xHookTarget", "merchant", true); err != nil {
+		t.Fatalf("CreateWatchedAddress failed: %v", err)
+	}
+	epTransfer, err := st.CreateWebhookEndpoint(ctx, model.WebhookEndpoint{
+		ChainNetworkID: netID, Name: "it-wh-transfer", URL: "https://example.com/transfer", Events: []string{"transfer"}, Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateWebhookEndpoint transfer failed: %v", err)
+	}
+	epReorg, err := st.CreateWebhookEndpoint(ctx, model.WebhookEndpoint{
+		ChainNetworkID: netID, Name: "it-wh-reorg", URL: "https://example.com/reorg", Events: []string{"reorg"}, Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateWebhookEndpoint reorg failed: %v", err)
+	}
+	defer func() {
+		_, _ = cleanupPool.Exec(ctx, `DELETE FROM webhook_delivery WHERE chain_network_id = $1`, int64(netID))
+		_, _ = cleanupPool.Exec(ctx, `DELETE FROM webhook_endpoint WHERE chain_network_id = $1`, int64(netID))
+		_, _ = cleanupPool.Exec(ctx, `DELETE FROM watched_address WHERE chain_network_id = $1`, int64(netID))
+	}()
+	hookCommit := []model.TaskCommit{{
+		TaskKey: "it_erc20", LastBlock: 100, LastHash: "0xh100",
+		Records: []model.DecodedRecord{{
+			Kind: "erc20_transfer",
+			Transfer: &model.DecodedTransfer{
+				ChainNetworkID: netID, BlockHeight: 100, TxHash: "0xtx_hook", EventIndex: "5",
+				TokenAddress: "0xtok1", FromAddress: "0xother", ToAddress: "0xhooktarget", Amount: big.NewInt(123),
+				TransferType: model.TransferTypeToken, DecoderName: "erc20_transfer", DecoderVersion: "v1",
+			},
+		}},
+	}}
+	if err := st.SaveIngestBatch(ctx, netID, blocks[:1], hookCommit); err != nil {
+		t.Fatalf("SaveIngestBatch hook failed: %v", err)
+	}
+	// 同笔转账再经回填写入应跳过且不重复入队 webhook_delivery。
+	// Re-writing the same transfer via backfill must skip and not duplicate webhook_delivery.
+	hookDupInserted, err := st.SaveBackfillBatch(ctx, netID, blocks[:1], hookCommit)
+	if err != nil || hookDupInserted != 0 {
+		t.Fatalf("expected 0 inserted for duplicate hookCommit, got %d err=%v", hookDupInserted, err)
+	}
+	var hookDelCount, reorgDelCount int
+	eventID := fmt.Sprintf("%d:0xtx_hook:5", netID)
+	if err := cleanupPool.QueryRow(ctx, `SELECT COUNT(*) FROM webhook_delivery WHERE endpoint_id = $1 AND event_id = $2`,
+		epTransfer.ID, eventID).Scan(&hookDelCount); err != nil || hookDelCount != 1 {
+		t.Fatalf("expected 1 webhook_delivery for it-wh-transfer, got %d err=%v", hookDelCount, err)
+	}
+	if err := cleanupPool.QueryRow(ctx, `SELECT COUNT(*) FROM webhook_delivery WHERE endpoint_id = $1 AND event_id = $2`,
+		epReorg.ID, eventID).Scan(&reorgDelCount); err != nil || reorgDelCount != 0 {
+		t.Fatalf("expected 0 webhook_delivery for it-wh-reorg, got %d err=%v", reorgDelCount, err)
 	}
 	if err := st.SaveIngestBatch(ctx, netID, blocks[:1], []model.TaskCommit{{
 		TaskKey: "it_erc20", LastBlock: 100, LastHash: "0xh100",

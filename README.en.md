@@ -12,13 +12,13 @@ An extensible **multi-chain indexing platform in Go** using **`go-ethereum` and 
 
 - **Phase 1 (EVM Sepolia Vertical Slice) complete — all legacy V1 code removed**:
   - `internal/config/yaml.go`: Layered YAML loading (`configs/config.yaml` → `configs/{test|production}.yaml`), `${ENV_VAR}` expansion, and fail-fast validation.
-  - `internal/core/{model,ports,errors}`: Chain-agnostic models, `IngestStore` / `QueryStore` / `ChainAdapter` / `Scope` / `Decoder` contracts, and 6 sentinel errors.
-  - `internal/engine/{registry,scope,runner,scheduler,backfill}`: Static registries, 4 built-in scopes (`full`/`contract`/`address`/`composite` + incremental `AddressScope` reloader), single-fetch multi-task fan-out `Ingestor`, `ErrReorgTooDeep` guard, concurrent fault-isolated multi-chain `Scheduler`, and chain-agnostic `backfill.Worker` with pluggable `HistoryProviderRegistry` (`rpc_range` + `alchemy`, extensible to `trongrid`/`helius`, auto-deduplicating across tasks without mutating `indexer_cursor`).
-  - `internal/chains/evm/{client,planner,scanner,decoder,mapper,finality,tokenmeta,blocktime,alchemy}`: Error classification & backoff retries, batched headers, on-demand native ETH scanning, range bisection, `erc20_transfer@v1` / `erc721_transfer@v1` / `native_transfer@v1` decoders, query plan merging, `finalized` head support, reorg depth guard, ERC-20 metadata resolver + enrichment worker (`tokenmeta`), binary-search timestamp-to-block resolver (`blocktime`), and rate-limited Alchemy history client (`alchemy`).
-  - `internal/storage/{postgres,memory}` + `migrations/{001_init_core,002_platform_tables,003_backfill_jobs}.sql`: 7 core tables + 4 platform tables + `backfill_job` table (Chinese DB comments, `ON DELETE CASCADE`, `NUMERIC(78,0)`, keyset indexes, advisory lock, `EnsureNetwork`, `SyncTasks`, `AdminStore`, and `BackfillStore`).
+  - `internal/core/{model,ports,errors}`: Chain-agnostic models, `IngestStore` / `QueryStore` / `AdminStore` / `BackfillStore` / `GapStore` / `ChainAdapter` / `Scope` / `Decoder` contracts, and 8 sentinel errors (including `ErrHistoryPruned`).
+  - `internal/engine/{registry,scope,runner,scheduler,backfill}`: Static registries, 4 built-in scopes (`full`/`contract`/`address`/`composite` + incremental `AddressScope` reloader), single-fetch multi-task fan-out `Ingestor` (with `resolveInitialStartBlock` wiring and `gap_policy: halt | skip_and_record`), `ErrReorgTooDeep` guard, concurrent fault-isolated multi-chain `Scheduler` (backs off cleanly on `4444`), and chain-agnostic `backfill.Worker` with `HistoryProviderRegistry` (`rpc_range` + `alchemy`, extensible to `trongrid`/`helius`), protected by a dedicated `backfill:<network>` advisory lock so `--mode=api` can also run backfill jobs safely without touching `indexer_cursor`.
+  - `internal/chains/evm/{client,planner,scanner,decoder,mapper,finality,tokenmeta,blocktime,alchemy}`: Error classification (including EIP-4444 `4444` and `-32701`) & backoff retries, `FailoverClient` ordered multi-RPC failover (`rpc_urls` with cooldown and archive fallback), batched headers, on-demand native ETH scanning, range bisection, `erc20_transfer@v1` / `erc721_transfer@v1` / `native_transfer@v1` decoders, query plan merging, `finalized` head support, reorg depth guard, ERC-20 metadata resolver + enrichment worker (`tokenmeta`), binary-search timestamp-to-block resolver (`blocktime`), and rate-limited Alchemy history client (`alchemy`).
+  - `internal/storage/{postgres,memory}` + `migrations/{001_init_core,002_platform_tables,003_backfill_jobs,004_sync_gaps,005_transfer_global_unique}.sql`: 7 core tables + 4 platform tables + `backfill_job` + `sync_gap` + global unique index `uidx_chain_transfer_canonical_event` (Chinese DB comments, `ON DELETE CASCADE`, `NUMERIC(78,0)`, keyset indexes, advisory locks, bidirectional `alc:` dedup skipping duplicates silently, `EnsureNetwork`, `SyncTasks`, `AdminStore`, `BackfillStore`, and `GapStore`).
   - `internal/webhook/`: HMAC-SHA256 signing (`X-Indexer-Signature`), exponential backoff dispatcher, and DB-backed retry worker wired into graceful shutdown.
-  - `internal/observability/{logging,metrics}`: `slog` text/json logger with URL redaction and zero-dependency Prometheus `/metrics`.
-  - `internal/api`: Stdlib `net/http` server exposing `/healthz`, `/metrics`, HMAC-SHA256 login (`/api/v1/auth/*`), query endpoints (`/api/v1/{chains,status,tasks,transfers}`), admin CRUD (`/api/v1/{watched-addresses,webhooks,webhook-deliveries,failed-events}`), and dual-mode backfill routes (`/api/v1/{backfill-config,backfill-jobs}`).
+  - `internal/observability/{logging,metrics}`: `slog` text/json logger with URL redaction and zero-dependency Prometheus `/metrics` (including `indexer_rpc_failovers_total` and `indexer_sync_gaps_total`).
+  - `internal/api`: Stdlib `net/http` server exposing `/healthz`, `/metrics`, HMAC-SHA256 login (`/api/v1/auth/*`), query endpoints (`/api/v1/{chains,status,tasks,transfers}`), admin CRUD (`/api/v1/{watched-addresses,webhooks,webhook-deliveries,failed-events}`), dual-mode backfill routes (`/api/v1/{backfill-config,backfill-jobs}`), and sync gap routes (`/api/v1/sync-gaps`).
   - `web/`: Modular **Vue 3 + `vue-router` + TypeScript + `viem`** admin console (9 views: login, overview, transfers, tasks, watched addresses, **RPC backfill**, **Alchemy backfill**, webhooks, DLQ, and MetaMask wallet demo).
 - **Scaffolded for Later Phases**: `internal/engine/finality`, `api/{handler,router}`, and `chains/{tron,solana}` (Phase 2/3).
 
@@ -62,7 +62,8 @@ multi-chain-indexer/
 │   ├── api/                     # server.go + auth.go + admin.go + backfill.go + middleware/
 │   ├── webhook/                 # HMAC-SHA256 signed webhook dispatcher & DB-backed worker
 │   └── observability/{logging,metrics}/
-├── migrations/                  # 001_init_core.sql + 002_platform_tables.sql + 003_backfill_jobs.sql + embed.go
+├── migrations/                  # 001 ~ 005 idempotent SQL migrations + embed.go
+├── scripts/                     # start-test.sh / start-prod.sh full-stack launch scripts
 ├── web/                         # Modular Vue 3 + vue-router + TypeScript + viem admin console
 ├── deployments/                 # [scaffold] test / production
 ├── tests/                       # integration/ (real PG tests) & fixtures/
@@ -118,6 +119,7 @@ docker compose config -q
 | `GET /api/v1/webhook-deliveries`, `POST /api/v1/webhook-deliveries/{id}/retry` | Inspect delivery audit log and retry failed rows |
 | `GET /api/v1/failed-events`, `POST /api/v1/failed-events/{id}/status` | Inspect DLQ rows and update status (`open`/`ignored`/`replayed`) |
 | `GET /api/v1/backfill-config`, `GET/POST /api/v1/backfill-jobs`, `POST /api/v1/backfill-jobs/{id}/cancel` | Manage dual-mode backfill jobs (`rpc_range` and `alchemy`) |
+| `GET /api/v1/sync-gaps`, `POST /api/v1/sync-gaps/{id}/status` | Inspect sync gaps (pruned history ranges) and update status (`open`/`backfilling`/`resolved`/`ignored`) |
 
 ### Optional Environment Variables (Alchemy Backfill)
 

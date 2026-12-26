@@ -55,7 +55,7 @@ func (f *fakeHistoryProvider) FetchTransfers(_ context.Context, q HistoryQuery) 
 		return HistoryPage{
 			PageKey: "p2",
 			Transfers: []HistoryTransfer{{
-				BlockHeight: 5, TxHash: "0xa1", EventIndex: "tx", From: q.FromAddr, To: "0xb",
+				BlockHeight: 5, TxHash: f.name + "_a1", EventIndex: "tx", From: q.FromAddr, To: "0xb",
 				Category: cat, TokenAddress: model.NativeTokenAddress, Symbol: "NATIVE", Decimals: 18, AmountRaw: "1000",
 			}},
 		}, nil
@@ -67,7 +67,7 @@ func (f *fakeHistoryProvider) FetchTransfers(_ context.Context, q HistoryQuery) 
 		}
 		return HistoryPage{
 			Transfers: []HistoryTransfer{{
-				BlockHeight: 6, TxHash: "0xa2", EventIndex: "3", From: "0xc", To: q.ToAddr,
+				BlockHeight: 6, TxHash: f.name + "_a2", EventIndex: "3", From: "0xc", To: q.ToAddr,
 				Category: cat, TokenAddress: "0xusdc", Symbol: "USDC", Decimals: 6, AmountRaw: "2000000",
 			}},
 		}, nil
@@ -119,7 +119,9 @@ func TestBackfillMultiChainPluginsWithoutTouchingCursor(t *testing.T) {
 		}
 	}
 	doneRPC, _ := mem.GetBackfillJob(ctx, netID, rpcJob.ID)
-	if doneRPC.Status != model.BackfillStatusCompleted || doneRPC.FromHeight != 10 || doneRPC.ToHeight != 14 || doneRPC.InsertedCount != 2 {
+	// 两个分片均返回同一笔 0xrpc_tx#0，去重后真实新增条数应为 1。
+	// Both chunks return the same 0xrpc_tx#0, so real inserted count must be 1 after dedup.
+	if doneRPC.Status != model.BackfillStatusCompleted || doneRPC.FromHeight != 10 || doneRPC.ToHeight != 14 || doneRPC.InsertedCount != 1 {
 		t.Fatalf("unexpected completed rpc job: %+v", doneRPC)
 	}
 
@@ -166,6 +168,29 @@ func TestBackfillMultiChainPluginsWithoutTouchingCursor(t *testing.T) {
 	doneTron, _ := mem.GetBackfillJob(ctx, netID, tronJob.ID)
 	if doneTron.Status != model.BackfillStatusCompleted || doneTron.InsertedCount != 2 {
 		t.Fatalf("unexpected completed trongrid job: %+v", doneTron)
+	}
+
+	// 4) 重复执行相同 alchemy 任务，去重后真实新增条数必须为 0。
+	// 4) Re-running the same alchemy job must record InsertedCount == 0 when every row is a duplicate.
+	dupAlcJob, err := mem.CreateBackfillJob(ctx, model.BackfillJob{
+		ChainNetworkID: netID, Mode: model.BackfillModeAlchemy, TaskKey: "bf_alc_dup",
+		Addresses: []string{"0xalice"}, Categories: []string{"external", "erc20"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 6 {
+		worked, err := w.RunOnce(ctx)
+		if err != nil {
+			t.Fatalf("dup alchemy backfill step failed: %v", err)
+		}
+		if !worked {
+			break
+		}
+	}
+	doneDupAlc, _ := mem.GetBackfillJob(ctx, netID, dupAlcJob.ID)
+	if doneDupAlc.Status != model.BackfillStatusCompleted || doneDupAlc.InsertedCount != 0 {
+		t.Fatalf("expected 0 inserted rows on duplicate alchemy job, got %+v", doneDupAlc)
 	}
 
 	// 主游标必须仍停在 99。

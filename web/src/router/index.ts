@@ -6,6 +6,7 @@ import BackfillRPCView from '@/views/BackfillRPCView.vue'
 import FailedEventsView from '@/views/FailedEventsView.vue'
 import LoginView from '@/views/LoginView.vue'
 import OverviewView from '@/views/OverviewView.vue'
+import SyncGapsView from '@/views/SyncGapsView.vue'
 import TasksView from '@/views/TasksView.vue'
 import TransfersView from '@/views/TransfersView.vue'
 import WalletView from '@/views/WalletView.vue'
@@ -76,6 +77,12 @@ const router = createRouter({
           name: 'dlq',
           component: FailedEventsView,
           meta: { title: '死信队列' },
+        },
+        {
+          path: 'sync-gaps',
+          name: 'sync-gaps',
+          component: SyncGapsView,
+          meta: { title: '同步缺口' },
         },
         {
           path: 'wallet',

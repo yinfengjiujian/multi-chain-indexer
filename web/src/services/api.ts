@@ -4,6 +4,7 @@ import type {
   FailedEvent,
   IndexStatus,
   LoginResponse,
+  SyncGap,
   TasksResponse,
   TransferQuery,
   TransfersResponse,
@@ -277,4 +278,34 @@ export async function createBackfillJob(payload: {
 export async function cancelBackfillJob(id: number): Promise<void> {
   const res = await authFetch(`/api/v1/backfill-jobs/${id}/cancel`, { method: 'POST' })
   if (!res.ok) throw new Error(await parseJSONError(res, '取消回填任务失败'))
+}
+
+// fetchSyncGaps 查询当前网络的区块同步缺口列表。
+// fetchSyncGaps calls GET /api/v1/sync-gaps with optional status filtering.
+export async function fetchSyncGaps(
+  status = '',
+  limit = 50,
+): Promise<{ items: SyncGap[]; count: number }> {
+  const params = new URLSearchParams({ limit: String(limit) })
+  if (status) params.set('status', status)
+  const res = await authFetch(`/api/v1/sync-gaps?${params.toString()}`)
+  if (!res.ok) throw new Error(await parseJSONError(res, '加载同步缺口失败'))
+  return res.json()
+}
+
+// updateSyncGapStatus 更新同步缺口状态及可选关联回填任务 ID。
+// updateSyncGapStatus calls POST /api/v1/sync-gaps/:id/status.
+export async function updateSyncGapStatus(
+  id: number,
+  status: SyncGap['status'],
+  backfillJobId?: number,
+): Promise<void> {
+  const body: { status: SyncGap['status']; backfillJobId?: number } = { status }
+  if (backfillJobId !== undefined) body.backfillJobId = backfillJobId
+  const res = await authFetch(`/api/v1/sync-gaps/${id}/status`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) throw new Error(await parseJSONError(res, '更新缺口状态失败'))
 }

@@ -12,13 +12,13 @@
 
 - **Phase 1（EVM Sepolia 闭环）已全部落地并移除所有 V1 兼容代码**：
   - `internal/config/yaml.go`：分层 YAML 加载（`configs/config.yaml` → `configs/{test|production}.yaml`）、`${ENV_VAR}` 展开与 Fail-Fast 强校验。
-  - `internal/core/{model,ports,errors}`：跨链统一模型、`IngestStore` / `QueryStore` / `ChainAdapter` / `Scope` / `Decoder` 接口与 6 类哨兵错误。
-  - `internal/engine/{registry,scope,runner,scheduler,backfill}`：静态注册表、4 个内置 Scope（`full`/`contract`/`address`/`composite` + `AddressScope` 增量热加载 `reload.go`）、单链多任务扇出 `Ingestor`、`ErrReorgTooDeep` 安全阀、多链并发隔离 `Scheduler` 与双模式独立历史回填 `backfill.Worker`（RPC 区间 + Alchemy 全历史，不触碰 `indexer_cursor`）。
-  - `internal/chains/evm/{client,planner,scanner,decoder,mapper,finality,tokenmeta,blocktime,alchemy}`：错误分类与退避重试、批量拉头、原生 ETH 按需扫描、二分拆批、`erc20_transfer@v1` / `erc721_transfer@v1` / `native_transfer@v1` 解码、查询计划合并（分离原生全扫与日志合约白名单）、`finalized` 标签、回滚深度保护、ERC-20 元信息解析与 Worker（`tokenmeta`）、时间戳二分换算高度（`blocktime`）及限速 Alchemy 全历史客户端（`alchemy`）。
-  - `internal/storage/{postgres,memory}` + `migrations/{001_init_core,002_platform_tables,003_backfill_jobs}.sql`：7 张核心表 + 4 张平台扩展表 + `backfill_job` 回填任务表（纯中文表/字段注释、`ON DELETE CASCADE`、`NUMERIC(78,0)`、Keyset 组合索引、Advisory Lock、`EnsureNetwork` 防混库校验、`SyncTasks`、`AdminStore` CRUD 与 `BackfillStore`）。
+  - `internal/core/{model,ports,errors}`：跨链统一模型、`IngestStore` / `QueryStore` / `AdminStore` / `BackfillStore` / `GapStore` / `ChainAdapter` / `Scope` / `Decoder` 接口与 8 类哨兵错误（含 `ErrHistoryPruned`）。
+  - `internal/engine/{registry,scope,runner,scheduler,backfill}`：静态注册表、4 个内置 Scope（`full`/`contract`/`address`/`composite` + `AddressScope` 增量热加载 `reload.go`）、单链多任务扇出 `Ingestor`（含 `resolveInitialStartBlock` 起步高度接线、`gap_policy: halt | skip_and_record` 缺口策略）、`ErrReorgTooDeep` 安全阀、多链并发隔离 `Scheduler`（遇 `4444` 裁剪历史退避告警）与双模式独立历史回填 `backfill.Worker`（RPC 区间 + 插件化 `HistoryProviderRegistry`，专用 `backfill:<network>` 建议锁保护，支持 `--mode=api` 独立执行回填且不触碰 `indexer_cursor`）。
+  - `internal/chains/evm/{client,planner,scanner,decoder,mapper,finality,tokenmeta,blocktime,alchemy}`：错误分类（含 EIP-4444 `4444` / `-32701`）与退避重试、`FailoverClient` 主备多 RPC 故障切换（`rpc_urls` 冷却与归档兜底）、批量拉头、原生 ETH 按需扫描、二分拆批、`erc20_transfer@v1` / `erc721_transfer@v1` / `native_transfer@v1` 解码、查询计划合并（分离原生全扫与日志合约白名单）、`finalized` 标签、回滚深度保护、ERC-20 元信息解析与 Worker（`tokenmeta`）、时间戳二分换算高度（`blocktime`）及限速 Alchemy 全历史客户端（`alchemy`）。
+  - `internal/storage/{postgres,memory}` + `migrations/{001_init_core,002_platform_tables,003_backfill_jobs,004_sync_gaps,005_transfer_global_unique}.sql`：7 张核心表 + 4 张平台扩展表 + `backfill_job` 回填任务表 + `sync_gap` 同步缺口表 + `uidx_chain_transfer_canonical_event` 全局硬唯一索引（纯中文表/字段注释、`ON DELETE CASCADE`、`NUMERIC(78,0)`、Keyset 组合索引、Advisory Lock、全局双向 `alc:` 防重遇重复静默跳过、`EnsureNetwork` 防混库校验、`SyncTasks`、`AdminStore`、`BackfillStore` 与 `GapStore`）。
   - `internal/webhook/`：HMAC-SHA256 签名（`X-Indexer-Signature`）、指数退避重试投递器与 DB 持久化队列 Worker（均已接入优雅停机）。
-  - `internal/observability/{logging,metrics}`：`slog` text/json + URL 脱敏、零依赖 Prometheus 文本格式 `/metrics`。
-  - `internal/api`：纯标准库 `net/http` 提供 `/healthz`、`/metrics`、HMAC-SHA256 登录鉴权（`/api/v1/auth/*`）、查询接口（`/api/v1/{chains,status,tasks,transfers}`）、管理 CRUD（`/api/v1/{watched-addresses,webhooks,webhook-deliveries,failed-events}`）以及双模式回填接口（`/api/v1/{backfill-config,backfill-jobs}`）。
+  - `internal/observability/{logging,metrics}`：`slog` text/json + URL 脱敏、零依赖 Prometheus 文本格式 `/metrics`（含 `indexer_rpc_failovers_total`、`indexer_sync_gaps_total`）。
+  - `internal/api`：纯标准库 `net/http` 提供 `/healthz`、`/metrics`、HMAC-SHA256 登录鉴权（`/api/v1/auth/*`）、查询接口（`/api/v1/{chains,status,tasks,transfers}`）、管理 CRUD（`/api/v1/{watched-addresses,webhooks,webhook-deliveries,failed-events}`）、双模式回填接口（`/api/v1/{backfill-config,backfill-jobs}`）以及同步缺口接口（`/api/v1/sync-gaps`）。
   - `web/`：模块化 **Vue 3 + `vue-router` + TypeScript + `viem`** 管理后台（共 9 个视图：登录、概览、转账流水、任务与游标、监听地址、**补历史 (RPC)**、**补历史 (Alchemy)**、Webhook 管理、死信队列、钱包演示）。
 - **待扩展模块（占位骨架）**：`internal/engine/finality`、`api/{handler,router}`、`chains/{tron,solana}`（Phase 2/3）。
 
@@ -62,7 +62,8 @@ multi-chain-indexer/
 │   ├── api/                     # server.go + auth.go + admin.go + backfill.go + middleware/
 │   ├── webhook/                 # HMAC-SHA256 签名投递与 DB 队列重试 Worker
 │   └── observability/{logging,metrics}/
-├── migrations/                  # 001_init_core.sql + 002_platform_tables.sql + 003_backfill_jobs.sql + embed.go
+├── migrations/                  # 001 ~ 005 幂等建表/索引 SQL + embed.go
+├── scripts/                     # start-test.sh / start-prod.sh 前后端一键启停脚本
 ├── web/                         # Vue 3 + vue-router + TypeScript + viem 分层管理后台
 ├── deployments/                 # [占位] test / production
 ├── tests/                       # integration/（真实 PG 集成测试）与 fixtures/
@@ -118,6 +119,7 @@ docker compose config -q
 | `GET /api/v1/webhook-deliveries`、`POST /api/v1/webhook-deliveries/{id}/retry` | Webhook 投递审计日志查询与失败一键重试 |
 | `GET /api/v1/failed-events`、`POST /api/v1/failed-events/{id}/status` | 死信队列（DLQ）查询与 `open`/`ignored`/`replayed` 状态流转 |
 | `GET /api/v1/backfill-config`、`GET/POST /api/v1/backfill-jobs`、`POST /api/v1/backfill-jobs/{id}/cancel` | 双模式历史回填（`rpc_range` 高度/时间区间、`alchemy` 创世至今）管理与状态查询 |
+| `GET /api/v1/sync-gaps`、`POST /api/v1/sync-gaps/{id}/status` | 同步缺口（`4444` 裁剪历史区间）查询与 `open`/`backfilling`/`resolved`/`ignored` 状态更新 |
 
 ### 可选环境变量（Alchemy 历史回填）
 

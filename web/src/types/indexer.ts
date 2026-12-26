@@ -182,3 +182,17 @@ export interface BackfillJob {
   createdAt: string
   updatedAt: string
 }
+
+// SyncGap 对应后端 /api/v1/sync-gaps 的区块同步缺口记录。
+// SyncGap mirrors a sync_gap record returned by the admin API.
+export interface SyncGap {
+  id: number
+  chainNetworkId: number
+  fromHeight: number
+  toHeight: number
+  reason: string
+  status: 'open' | 'backfilling' | 'resolved' | 'ignored'
+  backfillJobId?: number
+  createdAt: string
+  updatedAt: string
+}

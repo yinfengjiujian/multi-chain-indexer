@@ -2,11 +2,13 @@ package memory
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	coreerrors "github.com/yinfengjiujian/multi-chain-indexer/internal/core/errors"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
@@ -191,18 +193,19 @@ func (m *IngestMemoryStore) GetRawBlock(_ context.Context, chainNetworkID uint64
 // SaveIngestBatch 原子幂等写入区块、多任务解码转账记录及各自游标。
 // SaveIngestBatch atomically and idempotently persists blocks, decoded records, and per-task cursors.
 func (m *IngestMemoryStore) SaveIngestBatch(_ context.Context, chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit) error {
-	return m.saveBatch(chainNetworkID, blocks, commits, true)
+	_, err := m.saveBatch(chainNetworkID, blocks, commits, true)
+	return err
 }
 
-// SaveBackfillBatch 原子幂等写入回填数据，绝不修改主游标。
-// SaveBackfillBatch persists backfill data idempotently without modifying live cursors.
-func (m *IngestMemoryStore) SaveBackfillBatch(_ context.Context, chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit) error {
+// SaveBackfillBatch 原子幂等写入回填数据并返回真实新增转账条数，绝不修改主游标。
+// SaveBackfillBatch persists backfill data idempotently and returns inserted transfer row count without modifying live cursors.
+func (m *IngestMemoryStore) SaveBackfillBatch(_ context.Context, chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit) (uint64, error) {
 	return m.saveBatch(chainNetworkID, blocks, commits, false)
 }
 
-// saveBatch 共用内存幂等写入逻辑，仅在 updateCursor=true 时推进网络与任务游标。
-// saveBatch shares idempotent in-memory persistence, updating cursors only when updateCursor is true.
-func (m *IngestMemoryStore) saveBatch(chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit, updateCursor bool) error {
+// saveBatch 共用内存幂等写入逻辑，仅在 updateCursor=true 时推进网络与任务游标，并返回真实新增条数。
+// saveBatch shares idempotent in-memory persistence, updating cursors only when updateCursor is true and returning inserted row count.
+func (m *IngestMemoryStore) saveBatch(chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit, updateCursor bool) (uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -215,6 +218,12 @@ func (m *IngestMemoryStore) saveBatch(chainNetworkID uint64, blocks []model.RawB
 		cur.height = last.Height
 		cur.hash = last.Hash
 		m.netCursors[chainNetworkID] = cur
+	}
+
+	var insertedCount uint64
+	source := "live"
+	if !updateCursor {
+		source = "backfill"
 	}
 
 	for _, c := range commits {
@@ -244,6 +253,7 @@ func (m *IngestMemoryStore) saveBatch(chainNetworkID uint64, blocks []model.RawB
 			m.nextRowID++
 			m.transfers[k] = row
 			m.transferRows = append(m.transferRows, row)
+			insertedCount++
 
 			// 同步登记代币占位元信息，保持与 PostgreSQL chain_token 行为一致。
 			// Register token placeholder metadata to match PostgreSQL chain_token behavior.
@@ -254,6 +264,10 @@ func (m *IngestMemoryStore) saveBatch(chainNetworkID uint64, blocks []model.RawB
 					TokenType:       memoryTokenType(cp.TransferType),
 				}
 			}
+
+			// 命中已启用监听地址时，自动为订阅了 transfer 的启用 Webhook 端点入队待投递记录。
+			// Automatically enqueue pending webhook deliveries when a newly inserted transfer hits an enabled watched address.
+			m.enqueueWebhookIfWatchedLocked(chainNetworkID, c.TaskKey, source, &cp)
 		}
 		if updateCursor {
 			tcKey := fmt.Sprintf("%d:%s", chainNetworkID, c.TaskKey)
@@ -263,7 +277,104 @@ func (m *IngestMemoryStore) saveBatch(chainNetworkID uint64, blocks []model.RawB
 			m.taskCursors[tcKey] = tc
 		}
 	}
-	return nil
+	return insertedCount, nil
+}
+
+// enqueueWebhookIfWatchedLocked 在持有写锁时检查监听地址命中并幂等追加内存 webhook_delivery 记录。
+// enqueueWebhookIfWatchedLocked checks watched addresses and idempotently appends pending webhook deliveries while holding m.mu.
+func (m *IngestMemoryStore) enqueueWebhookIfWatchedLocked(chainNetworkID uint64, taskKey, source string, tr *model.DecodedTransfer) {
+	if len(m.watched) == 0 || len(m.endpoints) == 0 {
+		return
+	}
+	fromNorm := normalizeMemAddr(tr.FromAddress)
+	toNorm := normalizeMemAddr(tr.ToAddress)
+	matchedAddr := ""
+	for _, w := range m.watched {
+		if w.ChainNetworkID != chainNetworkID || !w.Enabled {
+			continue
+		}
+		if fromNorm != "" && w.Address == fromNorm {
+			matchedAddr = fromNorm
+			break
+		}
+		if toNorm != "" && w.Address == toNorm {
+			matchedAddr = toNorm
+			break
+		}
+	}
+	if matchedAddr == "" {
+		return
+	}
+	amountStr := "0"
+	if tr.Amount != nil {
+		amountStr = tr.Amount.String()
+	}
+	eventID := fmt.Sprintf("%d:%s:%s", chainNetworkID, tr.TxHash, tr.EventIndex)
+	payloadBytes, err := json.Marshal(map[string]any{
+		"eventType":      "transfer",
+		"eventId":        eventID,
+		"source":         source,
+		"chainNetworkId": chainNetworkID,
+		"taskKey":        taskKey,
+		"blockHeight":    tr.BlockHeight,
+		"txHash":         tr.TxHash,
+		"eventIndex":     tr.EventIndex,
+		"transferType":   string(tr.TransferType),
+		"tokenAddress":   tr.TokenAddress,
+		"fromAddress":    tr.FromAddress,
+		"toAddress":      tr.ToAddress,
+		"amount":         amountStr,
+		"matchedAddress": matchedAddr,
+		"decoderName":    tr.DecoderName,
+		"decoderVersion": tr.DecoderVersion,
+	})
+	if err != nil {
+		return
+	}
+	now := time.Now().UTC()
+	for _, ep := range m.endpoints {
+		if ep.ChainNetworkID != chainNetworkID || !ep.Enabled || !endpointSubscribesTransfer(ep.Events) {
+			continue
+		}
+		dup := false
+		for _, d := range m.deliveries {
+			if d.EndpointID == ep.ID && d.EventID == eventID {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		m.deliveries = append(m.deliveries, model.WebhookDelivery{
+			ID:             m.nextAdminID,
+			EndpointID:     ep.ID,
+			EndpointName:   ep.Name,
+			EndpointURL:    ep.URL,
+			ChainNetworkID: chainNetworkID,
+			TaskKey:        taskKey,
+			EventID:        eventID,
+			Payload:        string(payloadBytes),
+			Status:         "pending",
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		})
+		m.nextAdminID++
+	}
+}
+
+// endpointSubscribesTransfer 判断端点事件列表是否订阅了转账事件（空切片表示全部事件）。
+// endpointSubscribesTransfer returns true if events is empty (all events) or contains "transfer".
+func endpointSubscribesTransfer(events []string) bool {
+	if len(events) == 0 {
+		return true
+	}
+	for _, e := range events {
+		if strings.EqualFold(strings.TrimSpace(e), "transfer") {
+			return true
+		}
+	}
+	return false
 }
 
 // RollbackNetworkFrom 删除指定链网络高度 >= fromHeight 的区块与转账记录，并回退游标递增 Reorg 计数。

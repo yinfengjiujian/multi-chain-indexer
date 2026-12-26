@@ -226,7 +226,8 @@ func (w *Worker) stepRPCRange(ctx context.Context, job *model.BackfillJob) error
 	if len(records) > 0 {
 		commits = []model.TaskCommit{{TaskKey: taskKey, Records: records}}
 	}
-	if err := w.store.SaveBackfillBatch(ctx, job.ChainNetworkID, blocks, commits); err != nil {
+	inserted, err := w.store.SaveBackfillBatch(ctx, job.ChainNetworkID, blocks, commits)
+	if err != nil {
 		return w.failJob(ctx, job, fmt.Errorf("save backfill batch: %w", err))
 	}
 
@@ -240,7 +241,9 @@ func (w *Worker) stepRPCRange(ctx context.Context, job *model.BackfillJob) error
 		ToHeight:      toH,
 		CurrentHeight: chunkEnd,
 		ScannedDelta:  chunkEnd - nextStart + 1,
-		InsertedDelta: uint64(len(records)),
+		// 仅累计数据库真实新增的转账行数（跳过的重复记录不计入）。
+		// Only count rows actually inserted into storage (duplicates skipped are excluded).
+		InsertedDelta: inserted,
 	})
 }
 
@@ -359,7 +362,8 @@ func (w *Worker) stepProvider(ctx context.Context, job *model.BackfillJob, provi
 	if len(records) > 0 {
 		commits = []model.TaskCommit{{TaskKey: taskKey, Records: records}}
 	}
-	if err := w.store.SaveBackfillBatch(ctx, job.ChainNetworkID, blocks, commits); err != nil {
+	inserted, err := w.store.SaveBackfillBatch(ctx, job.ChainNetworkID, blocks, commits)
+	if err != nil {
 		return w.failJob(ctx, job, fmt.Errorf("save %s batch: %w", provider.Name(), err))
 	}
 
@@ -378,12 +382,14 @@ func (w *Worker) stepProvider(ctx context.Context, job *model.BackfillJob, provi
 		nextStatus = model.BackfillStatusCompleted
 	}
 	return w.store.UpdateBackfillProgress(ctx, job.ID, model.BackfillProgress{
-		Status:        nextStatus,
-		FromHeight:    job.FromHeight,
-		ToHeight:      job.ToHeight,
-		PageKey:       nextCursor,
-		ScannedDelta:  1,
-		InsertedDelta: uint64(len(records)),
+		Status:       nextStatus,
+		FromHeight:   job.FromHeight,
+		ToHeight:     job.ToHeight,
+		PageKey:      nextCursor,
+		ScannedDelta: 1,
+		// 仅累计数据库真实新增的转账行数（跳过的重复记录不计入）。
+		// Only count rows actually inserted into storage (duplicates skipped are excluded).
+		InsertedDelta: inserted,
 	})
 }
 
