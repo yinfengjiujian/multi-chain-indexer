@@ -37,45 +37,64 @@ func (f *fakeRPCScanner) ScanRange(_ context.Context, from, _ uint64, addrs, _ [
 	}}, nil
 }
 
-// fakeAlchemy 模拟单地址 from -> to 分页返回。
-// fakeAlchemy mocks Alchemy paginated history queries across from and to directions.
-type fakeAlchemy struct{}
-
-func (f *fakeAlchemy) FetchAssetTransfers(_ context.Context, _, _ uint64, fromAddr, toAddr string, _ []string, pageKey string) (AlchemyPage, error) {
-	if fromAddr != "" && pageKey == "" {
-		return AlchemyPage{
-			PageKey: "p2",
-			Transfers: []AlchemyTransfer{{
-				BlockHeight: 5, TxHash: "0xa1", UniqueID: "alc:1", From: fromAddr, To: "0xb",
-				Category: "external", TokenAddress: model.NativeTokenAddress, Symbol: "ETH", Decimals: 18, AmountRaw: "1000",
-			}},
-		}, nil
-	}
-	if toAddr != "" {
-		return AlchemyPage{
-			Transfers: []AlchemyTransfer{{
-				BlockHeight: 6, TxHash: "0xa2", UniqueID: "alc:2", From: "0xc", To: toAddr,
-				Category: "erc20", TokenAddress: "0xusdc", Symbol: "USDC", Decimals: 6, AmountRaw: "2000000",
-			}},
-		}, nil
-	}
-	return AlchemyPage{}, nil
+// fakeHistoryProvider 模拟可插拔的任意链历史 API 提供方（用于同时验证 EVM alchemy 与 TRON trongrid）。
+// fakeHistoryProvider mocks a pluggable HistoryProvider for multi-chain worker tests.
+type fakeHistoryProvider struct {
+	name      string
+	chainType model.ChainType
 }
 
-// TestBackfillDualModesWithoutTouchingCursor 验证 RPC 区间（含时间换算）与 Alchemy 分页回填绝不修改主游标。
-// TestBackfillDualModesWithoutTouchingCursor verifies both backfill modes complete without altering indexer_cursor.
-func TestBackfillDualModesWithoutTouchingCursor(t *testing.T) {
+func (f *fakeHistoryProvider) Name() string               { return f.name }
+func (f *fakeHistoryProvider) ChainType() model.ChainType { return f.chainType }
+func (f *fakeHistoryProvider) FetchTransfers(_ context.Context, q HistoryQuery) (HistoryPage, error) {
+	if q.FromAddr != "" && q.PageKey == "" {
+		cat := "external"
+		if f.chainType == model.ChainTypeTRON {
+			cat = "trx"
+		}
+		return HistoryPage{
+			PageKey: "p2",
+			Transfers: []HistoryTransfer{{
+				BlockHeight: 5, TxHash: "0xa1", EventIndex: "tx", From: q.FromAddr, To: "0xb",
+				Category: cat, TokenAddress: model.NativeTokenAddress, Symbol: "NATIVE", Decimals: 18, AmountRaw: "1000",
+			}},
+		}, nil
+	}
+	if q.ToAddr != "" {
+		cat := "erc20"
+		if f.chainType == model.ChainTypeTRON {
+			cat = "trc20"
+		}
+		return HistoryPage{
+			Transfers: []HistoryTransfer{{
+				BlockHeight: 6, TxHash: "0xa2", EventIndex: "3", From: "0xc", To: q.ToAddr,
+				Category: cat, TokenAddress: "0xusdc", Symbol: "USDC", Decimals: 6, AmountRaw: "2000000",
+			}},
+		}, nil
+	}
+	return HistoryPage{}, nil
+}
+
+// TestBackfillMultiChainPluginsWithoutTouchingCursor 验证 rpc_range、alchemy(EVM) 与 trongrid(TRON) 共用同一 Worker 且不改主游标。
+// TestBackfillMultiChainPluginsWithoutTouchingCursor verifies pluggable multi-chain providers execute cleanly without mutating indexer_cursor.
+func TestBackfillMultiChainPluginsWithoutTouchingCursor(t *testing.T) {
 	ctx := context.Background()
 	mem := memory.NewIngestMemoryStore()
 	netID, _ := mem.EnsureNetwork(ctx, model.NetworkIdentity{ChainType: model.ChainTypeEVM, Network: "ethereum-sepolia", NativeChainID: "11155111"})
 
-	// 先写入主游标在高度 99，验证回填完成后主游标纹丝不动。
-	// Seed live cursor at height 99 and ensure backfill leaves it untouched.
 	_ = mem.SaveIngestBatch(ctx, netID, []model.RawBlock{{ChainNetworkID: netID, Height: 99, Hash: "0xh99"}}, []model.TaskCommit{
 		{TaskKey: "live", LastBlock: 99, LastHash: "0xh99"},
 	})
 
-	w := NewWorker(mem, &fakeRPCScanner{}, &fakeAlchemy{}, mem, WorkerOptions{
+	reg := NewHistoryProviderRegistry()
+	if err := reg.Register(&fakeHistoryProvider{name: "alchemy", chainType: model.ChainTypeEVM}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Register(&fakeHistoryProvider{name: "trongrid", chainType: model.ChainTypeTRON}); err != nil {
+		t.Fatal(err)
+	}
+
+	w := NewWorker(mem, &fakeRPCScanner{}, reg, mem, WorkerOptions{
 		ChainNetworkID: netID,
 		ChunkSize:      3,
 	})
@@ -104,7 +123,7 @@ func TestBackfillDualModesWithoutTouchingCursor(t *testing.T) {
 		t.Fatalf("unexpected completed rpc job: %+v", doneRPC)
 	}
 
-	// 2) Alchemy 双方向分页回填
+	// 2) EVM Alchemy 插件回填
 	alcJob, err := mem.CreateBackfillJob(ctx, model.BackfillJob{
 		ChainNetworkID: netID, Mode: model.BackfillModeAlchemy, TaskKey: "bf_alc",
 		Addresses: []string{"0xalice"}, Categories: []string{"external", "erc20"},
@@ -124,6 +143,29 @@ func TestBackfillDualModesWithoutTouchingCursor(t *testing.T) {
 	doneAlc, _ := mem.GetBackfillJob(ctx, netID, alcJob.ID)
 	if doneAlc.Status != model.BackfillStatusCompleted || doneAlc.InsertedCount != 2 || doneAlc.ScannedCount != 3 {
 		t.Fatalf("unexpected completed alchemy job: %+v", doneAlc)
+	}
+
+	// 3) 无需改动 Worker，直接运行 TRON TronGrid 插件任务（验证多链顶层设计）。
+	// 3) Run a TRON trongrid plugin job through the exact same Worker without changing engine code.
+	tronJob, err := mem.CreateBackfillJob(ctx, model.BackfillJob{
+		ChainNetworkID: netID, Mode: model.BackfillMode("trongrid"), TaskKey: "bf_tron",
+		Addresses: []string{"TBase58Alice"}, Categories: []string{"trx", "trc20"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 6 {
+		worked, err := w.RunOnce(ctx)
+		if err != nil {
+			t.Fatalf("trongrid backfill step failed: %v", err)
+		}
+		if !worked {
+			break
+		}
+	}
+	doneTron, _ := mem.GetBackfillJob(ctx, netID, tronJob.ID)
+	if doneTron.Status != model.BackfillStatusCompleted || doneTron.InsertedCount != 2 {
+		t.Fatalf("unexpected completed trongrid job: %+v", doneTron)
 	}
 
 	// 主游标必须仍停在 99。

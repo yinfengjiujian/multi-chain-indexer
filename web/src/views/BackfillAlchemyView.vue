@@ -189,6 +189,12 @@ onMounted(() => {
       </div>
     </div>
 
+    <div
+      style="margin-bottom: 12px; padding: 10px 12px; border-radius: 6px; background: #ecfdf5; border: 1px solid #10b981; color: #065f46; font-size: 12.5px; line-height: 1.55"
+    >
+      <strong>✓ 已开启自动去重：</strong>Alchemy 的 <code>external</code> 原生转账归一化为 <code>tx</code>，<code>erc20 / erc721</code> 自动提取真实 <code>logIndex</code>，与实时扫描<strong>自动按 <code>(tx_hash, event_index)</code> 去重</strong>；<code>internal</code> 等无日志序号记录按业务五元组兜底去重，<strong>同一笔交易不会重复存储</strong>。
+    </div>
+
     <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px">
       <div class="cell-inline" style="gap: 16px; font-size: 13px">
         <label class="toggle"><input v-model="catExternal" type="checkbox" /> external（原生 ETH）</label>

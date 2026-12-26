@@ -12,72 +12,17 @@ import (
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/ports"
 )
 
-// AlchemyTransfer 描述 Alchemy 历史转账单条记录（解耦 engine 与 chains/evm）。
-// AlchemyTransfer is the engine-level view of a historical transfer returned by Alchemy.
-type AlchemyTransfer struct {
-	// 区块高度。
-	// Block height.
-	BlockHeight uint64
-	// 交易哈希。
-	// Transaction hash.
-	TxHash string
-	// 唯一事件定位键（保证幂等）。
-	// Deterministic unique ID for idempotency.
-	UniqueID string
-	// 转出方地址。
-	// Sender address.
-	From string
-	// 接收方地址。
-	// Recipient address.
-	To string
-	// 类别（external / internal / erc20 / erc721）。
-	// Transfer category.
-	Category string
-	// 代币合约地址（原生币为 "NATIVE"）。
-	// Token address or "NATIVE".
-	TokenAddress string
-	// 代币符号（可选）。
-	// Optional token symbol.
-	Symbol string
-	// 小数位（可选）。
-	// Optional decimals.
-	Decimals int
-	// 精确大整数金额（最小单位）。
-	// Exact base-unit amount.
-	AmountRaw string
-	// 出块时间戳（Unix 秒）。
-	// Block timestamp in Unix seconds.
-	Timestamp uint64
-}
-
-// AlchemyPage 封装单页 Alchemy 查询结果与下一页游标。
-// AlchemyPage holds one page of Alchemy historical transfers.
-type AlchemyPage struct {
-	// 当前页转账记录。
-	// Transfers in this page.
-	Transfers []AlchemyTransfer
-	// 下一页游标（空表示结束）。
-	// Continuation page key.
-	PageKey string
-}
-
-// AlchemyClient 抽象 Alchemy 历史查询能力，便于单测注入 Mock。
-// AlchemyClient abstracts paginated Alchemy history queries.
-type AlchemyClient interface {
-	FetchAssetTransfers(ctx context.Context, fromBlock, toBlock uint64, fromAddr, toAddr string, categories []string, pageKey string) (AlchemyPage, error)
-}
-
-// RPCHistoryScanner 抽象按地址集合与区块/时间区间执行标准 RPC 补扫的能力。
-// RPCHistoryScanner abstracts standard RPC range scanning for historical backfill.
+// RPCHistoryScanner 抽象按地址集合与区块/时间区间执行标准 RPC 补扫的能力（EVM / TRON / Solana 通用）。
+// RPCHistoryScanner abstracts standard RPC range scanning across chain families.
 type RPCHistoryScanner interface {
-	// LatestHeight 返回当前链最新区块高度。
-	// LatestHeight returns the current head height.
+	// LatestHeight 返回当前链最新区块高度或 Slot。
+	// LatestHeight returns the current head height or slot.
 	LatestHeight(ctx context.Context) (uint64, error)
-	// ResolveTimeRange 将起止时间戳（Unix 秒）换算为区块高度区间。
-	// ResolveTimeRange converts Unix timestamps to an inclusive block height range.
+	// ResolveTimeRange 将起止时间戳（Unix 秒）换算为区块高度或 Slot 区间。
+	// ResolveTimeRange converts Unix timestamps to an inclusive height/slot range.
 	ResolveTimeRange(ctx context.Context, head uint64, fromUnix, toUnix int64) (uint64, uint64, error)
 	// FetchBlocks 批量获取指定区间的真实规范区块头（用于外键与防虚假 Reorg）。
-	// FetchBlocks fetches canonical block headers for [fromHeight, toHeight].
+	// FetchBlocks fetches canonical block headers over [fromHeight, toHeight].
 	FetchBlocks(ctx context.Context, fromHeight, toHeight uint64) ([]model.RawBlock, error)
 	// ScanRange 扫描 [fromHeight, toHeight] 并返回命中 addresses 且属于 categories 的解码记录。
 	// ScanRange scans [fromHeight, toHeight] and returns decoded records matching addresses and categories.
@@ -85,12 +30,12 @@ type RPCHistoryScanner interface {
 }
 
 // TokenMetaUpdater 抽象可选的代币元数据顺手回填能力。
-// TokenMetaUpdater optionally persists token metadata discovered from Alchemy responses.
+// TokenMetaUpdater optionally persists token metadata discovered from history API providers.
 type TokenMetaUpdater interface {
 	UpdateTokenMeta(ctx context.Context, chainNetworkID uint64, meta model.TokenMeta) error
 }
 
-// WorkerOptions 配置双模式历史回填 Worker 的轮询间隔与分片大小。
+// WorkerOptions 配置多链历史回填 Worker 的轮询间隔与分片大小。
 // WorkerOptions configures polling cadence and chunk sizing for backfill.Worker.
 type WorkerOptions struct {
 	// 所属链网络 ID。
@@ -99,26 +44,26 @@ type WorkerOptions struct {
 	// 空闲时检查新任务的轮询间隔（默认 5s）。
 	// Polling interval when no jobs are active.
 	Interval time.Duration
-	// RPC 区间模式单轮处理区块数（默认 25 块）。
-	// Blocks processed per rpc_range chunk.
+	// RPC 区间模式单轮处理区块/Slot 数（默认 25）。
+	// Blocks/slots processed per rpc_range chunk.
 	ChunkSize uint64
 	// 结构化日志记录器。
 	// Structured logger.
 	Logger *slog.Logger
 }
 
-// Worker 执行 rpc_range 与 alchemy 两类独立历史回填任务（不修改主游标 indexer_cursor）。
-// Worker executes standalone rpc_range and alchemy backfill jobs without touching indexer_cursor.
+// Worker 调度 rpc_range 与任意已注册 HistoryProvider（alchemy / trongrid / helius 等）的历史回填任务。
+// Worker executes rpc_range and pluggable HistoryProvider backfill jobs without touching indexer_cursor.
 type Worker struct {
-	// 回填任务与无游标幂等落库存储。
+	// 回填任务与自动去重落库存储。
 	// Backfill store backend.
 	store ports.BackfillStore
-	// 标准 RPC 区间补扫器。
+	// 标准 RPC 区间补扫器（EVM / TRON / Solana 各自实现）。
 	// Standard RPC range scanner.
 	rpcScanner RPCHistoryScanner
-	// 可选 Alchemy 历史查询客户端（未配置密钥时为 nil）。
-	// Optional Alchemy history API client.
-	alchemy AlchemyClient
+	// 可插拔的历史 API 提供方注册表（如 alchemy / trongrid / helius）。
+	// Registry of external HistoryProvider plugins keyed by mode.
+	providers *HistoryProviderRegistry
 	// 可选代币元数据回填接口。
 	// Optional token metadata updater.
 	tokenUpdater TokenMetaUpdater
@@ -127,12 +72,12 @@ type Worker struct {
 	opts WorkerOptions
 }
 
-// NewWorker 创建双模式历史回填后台 Worker。
-// NewWorker constructs a dual-mode historical backfill worker.
+// NewWorker 创建多链双模式历史回填后台 Worker。
+// NewWorker constructs a chain-agnostic historical backfill worker.
 func NewWorker(
 	store ports.BackfillStore,
 	rpcScanner RPCHistoryScanner,
-	alchemy AlchemyClient,
+	providers *HistoryProviderRegistry,
 	tokenUpdater TokenMetaUpdater,
 	opts WorkerOptions,
 ) *Worker {
@@ -148,7 +93,7 @@ func NewWorker(
 	return &Worker{
 		store:        store,
 		rpcScanner:   rpcScanner,
-		alchemy:      alchemy,
+		providers:    providers,
 		tokenUpdater: tokenUpdater,
 		opts:         opts,
 	}
@@ -190,18 +135,17 @@ func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
-	switch job.Mode {
-	case model.BackfillModeRPCRange:
+	if job.Mode == model.BackfillModeRPCRange {
 		return true, w.stepRPCRange(ctx, job)
-	case model.BackfillModeAlchemy:
-		return true, w.stepAlchemy(ctx, job)
-	default:
-		return true, w.failJob(ctx, job, fmt.Errorf("unsupported backfill mode %q", job.Mode))
 	}
+	if provider, ok := w.providers.Get(string(job.Mode)); ok {
+		return true, w.stepProvider(ctx, job, provider)
+	}
+	return true, w.failJob(ctx, job, fmt.Errorf("history provider %q is not configured for this network", job.Mode))
 }
 
-// stepRPCRange 执行标准 RPC 区间回填的单个区块分片（支持按时间自动换算起止高度）。
-// stepRPCRange advances an rpc_range job by one block chunk.
+// stepRPCRange 执行标准 RPC 区间回填的单个区块/Slot 分片（支持按时间自动换算起止高度）。
+// stepRPCRange advances an rpc_range job by one block or slot chunk.
 func (w *Worker) stepRPCRange(ctx context.Context, job *model.BackfillJob) error {
 	if w.rpcScanner == nil {
 		return w.failJob(ctx, job, fmt.Errorf("rpc history scanner not configured"))
@@ -276,7 +220,7 @@ func (w *Worker) stepRPCRange(ctx context.Context, job *model.BackfillJob) error
 
 	taskKey := job.TaskKey
 	if taskKey == "" {
-		taskKey = "backfill"
+		taskKey = "backfill_rpc"
 	}
 	var commits []model.TaskCommit
 	if len(records) > 0 {
@@ -300,17 +244,14 @@ func (w *Worker) stepRPCRange(ctx context.Context, job *model.BackfillJob) error
 	})
 }
 
-// stepAlchemy 执行 Alchemy 精准全历史回填的单个分页请求（编码游标支持多地址 × from/to 断点续补）。
-// stepAlchemy advances an alchemy job by one paginated API call across addresses and directions.
-func (w *Worker) stepAlchemy(ctx context.Context, job *model.BackfillJob) error {
-	if w.alchemy == nil {
-		return w.failJob(ctx, job, fmt.Errorf("alchemy history API not configured (set ALCHEMY_*_RPC_URL env var)"))
-	}
+// stepProvider 执行任意已注册 HistoryProvider（alchemy / trongrid / helius 等）的单个分页请求。
+// stepProvider advances a pluggable HistoryProvider job by one paginated API call.
+func (w *Worker) stepProvider(ctx context.Context, job *model.BackfillJob, provider HistoryProvider) error {
 	if len(job.Addresses) == 0 {
 		return w.failJob(ctx, job, fmt.Errorf("backfill addresses must not be empty"))
 	}
 
-	addrIdx, dir, rawPageKey := decodeAlchemyCursor(job.PageKey)
+	addrIdx, dir, rawPageKey := decodeProviderCursor(job.PageKey)
 	if addrIdx >= len(job.Addresses) {
 		return w.store.UpdateBackfillProgress(ctx, job.ID, model.BackfillProgress{
 			Status:     model.BackfillStatusCompleted,
@@ -326,17 +267,24 @@ func (w *Worker) stepAlchemy(ctx context.Context, job *model.BackfillJob) error 
 		toAddr = addr
 	}
 
-	page, err := w.alchemy.FetchAssetTransfers(ctx, job.FromHeight, job.ToHeight, fromAddr, toAddr, job.Categories, rawPageKey)
+	page, err := provider.FetchTransfers(ctx, HistoryQuery{
+		FromBlock:  job.FromHeight,
+		ToBlock:    job.ToHeight,
+		FromAddr:   fromAddr,
+		ToAddr:     toAddr,
+		Categories: job.Categories,
+		PageKey:    rawPageKey,
+	})
 	if err != nil {
-		return w.failJob(ctx, job, fmt.Errorf("alchemy query (%s %s): %w", dir, addr, err))
+		return w.failJob(ctx, job, fmt.Errorf("%s query (%s %s): %w", provider.Name(), dir, addr, err))
 	}
 
 	if latest, err := w.store.GetBackfillJob(ctx, job.ChainNetworkID, job.ID); err == nil && latest.Status == model.BackfillStatusCancelled {
 		return nil
 	}
 
-	// 为该页涉及的每个去重高度补拉真实规范区块头，确保外键有效且绝不污染 Reorg 检测。
-	// Fetch real canonical headers for unique heights in this page so chain_block never gets synthetic hashes.
+	// 为该页涉及的去重高度补拉真实规范区块头，确保外键有效且绝不污染 Reorg 检测。
+	// Fetch canonical headers for unique heights in this page to preserve chain_block integrity.
 	heightSet := make(map[uint64]struct{}, len(page.Transfers))
 	for _, tr := range page.Transfers {
 		heightSet[tr.BlockHeight] = struct{}{}
@@ -354,10 +302,10 @@ func (w *Worker) stepAlchemy(ctx context.Context, job *model.BackfillJob) error 
 				blockHashByHeight[h] = hdrs[0].Hash
 			}
 		} else {
-			hash := fmt.Sprintf("alchemy:%d", h)
+			hash := fmt.Sprintf("%s:%d", provider.Name(), h)
 			blocks = append(blocks, model.RawBlock{
 				ChainNetworkID: job.ChainNetworkID,
-				ChainType:      model.ChainTypeEVM,
+				ChainType:      provider.ChainType(),
 				Height:         h,
 				Hash:           hash,
 				Finality:       model.FinalityFinalized,
@@ -372,25 +320,17 @@ func (w *Worker) stepAlchemy(ctx context.Context, job *model.BackfillJob) error 
 		if !ok {
 			continue
 		}
-		transferType := model.TransferTypeToken
-		decName := "alchemy_erc20"
-		switch tr.Category {
-		case "external", "internal":
-			transferType = model.TransferTypeNative
-			decName = "alchemy_" + tr.Category
-		case "erc721":
-			transferType = model.TransferTypeNFT
-			decName = "alchemy_erc721"
-		}
+		transferType, tokenType := classifyCategory(provider.ChainType(), tr.Category)
+		decName := provider.Name() + "_" + strings.ToLower(strings.TrimSpace(tr.Category))
 		records = append(records, model.DecodedRecord{
 			Kind:       decName,
-			DecoderKey: "evm/" + decName + "@v1",
+			DecoderKey: string(provider.ChainType()) + "/" + decName + "@v1",
 			Transfer: &model.DecodedTransfer{
 				ChainNetworkID: job.ChainNetworkID,
 				BlockHeight:    tr.BlockHeight,
 				BlockHash:      blockHashByHeight[tr.BlockHeight],
 				TxHash:         tr.TxHash,
-				EventIndex:     tr.UniqueID,
+				EventIndex:     tr.EventIndex,
 				TokenAddress:   tr.TokenAddress,
 				FromAddress:    tr.From,
 				ToAddress:      tr.To,
@@ -401,32 +341,26 @@ func (w *Worker) stepAlchemy(ctx context.Context, job *model.BackfillJob) error 
 			},
 		})
 		if w.tokenUpdater != nil && tr.Symbol != "" {
-			tt := "ERC20"
-			if transferType == model.TransferTypeNative {
-				tt = "NATIVE"
-			} else if transferType == model.TransferTypeNFT {
-				tt = "ERC721"
-			}
 			_ = w.tokenUpdater.UpdateTokenMeta(ctx, job.ChainNetworkID, model.TokenMeta{
 				ContractAddress: tr.TokenAddress,
 				Symbol:          tr.Symbol,
 				Name:            tr.Symbol,
 				Decimals:        tr.Decimals,
-				TokenType:       tt,
+				TokenType:       tokenType,
 			})
 		}
 	}
 
 	taskKey := job.TaskKey
 	if taskKey == "" {
-		taskKey = "backfill_alchemy"
+		taskKey = "backfill_" + provider.Name()
 	}
 	var commits []model.TaskCommit
 	if len(records) > 0 {
 		commits = []model.TaskCommit{{TaskKey: taskKey, Records: records}}
 	}
 	if err := w.store.SaveBackfillBatch(ctx, job.ChainNetworkID, blocks, commits); err != nil {
-		return w.failJob(ctx, job, fmt.Errorf("save alchemy batch: %w", err))
+		return w.failJob(ctx, job, fmt.Errorf("save %s batch: %w", provider.Name(), err))
 	}
 
 	// 计算下一游标：有 pageKey 继续本方向；否则 from -> to -> 下一个地址 -> completed。
@@ -435,11 +369,11 @@ func (w *Worker) stepAlchemy(ctx context.Context, job *model.BackfillJob) error 
 	nextCursor := ""
 	switch {
 	case page.PageKey != "":
-		nextCursor = encodeAlchemyCursor(addrIdx, dir, page.PageKey)
+		nextCursor = encodeProviderCursor(addrIdx, dir, page.PageKey)
 	case dir == "from":
-		nextCursor = encodeAlchemyCursor(addrIdx, "to", "")
+		nextCursor = encodeProviderCursor(addrIdx, "to", "")
 	case addrIdx+1 < len(job.Addresses):
-		nextCursor = encodeAlchemyCursor(addrIdx+1, "from", "")
+		nextCursor = encodeProviderCursor(addrIdx+1, "from", "")
 	default:
 		nextStatus = model.BackfillStatusCompleted
 	}
@@ -451,6 +385,29 @@ func (w *Worker) stepAlchemy(ctx context.Context, job *model.BackfillJob) error 
 		ScannedDelta:  1,
 		InsertedDelta: uint64(len(records)),
 	})
+}
+
+// classifyCategory 将各链资产类别统一映射为平台 TransferType 与 chain_token.token_type。
+// classifyCategory maps chain-specific category labels into unified transfer and token types.
+func classifyCategory(chainType model.ChainType, category string) (model.TransferType, string) {
+	switch strings.ToLower(strings.TrimSpace(category)) {
+	case "external", "internal", "native", "trx", "sol":
+		return model.TransferTypeNative, "NATIVE"
+	case "erc721", "nft":
+		return model.TransferTypeNFT, "ERC721"
+	case "trc20":
+		return model.TransferTypeToken, "TRC20"
+	case "spl":
+		return model.TransferTypeToken, "SPL"
+	default:
+		if chainType == model.ChainTypeTRON {
+			return model.TransferTypeToken, "TRC20"
+		}
+		if chainType == model.ChainTypeSolana {
+			return model.TransferTypeToken, "SPL"
+		}
+		return model.TransferTypeToken, "ERC20"
+	}
 }
 
 // failJob 将任务状态标记为 failed 并记录脱敏错误摘要。
@@ -467,15 +424,15 @@ func (w *Worker) failJob(ctx context.Context, job *model.BackfillJob, err error)
 	return err
 }
 
-// encodeAlchemyCursor 编码 (地址序号, from/to, 原始 pageKey)。
-// encodeAlchemyCursor packs address index, direction, and raw Alchemy pageKey.
-func encodeAlchemyCursor(addrIdx int, dir, pageKey string) string {
+// encodeProviderCursor 编码 (地址序号, from/to, 原始游标)。
+// encodeProviderCursor packs address index, direction, and raw pagination cursor.
+func encodeProviderCursor(addrIdx int, dir, pageKey string) string {
 	return fmt.Sprintf("%d:%s:%s", addrIdx, dir, pageKey)
 }
 
-// decodeAlchemyCursor 解析断点续补游标；空串默认从第 0 个地址的 from 方向开始。
-// decodeAlchemyCursor parses the packed Alchemy cursor, defaulting to 0:from:.
-func decodeAlchemyCursor(cursor string) (int, string, string) {
+// decodeProviderCursor 解析断点续补游标；空串默认从第 0 个地址的 from 方向开始。
+// decodeProviderCursor parses the packed cursor, defaulting to 0:from:.
+func decodeProviderCursor(cursor string) (int, string, string) {
 	if cursor == "" {
 		return 0, "from", ""
 	}

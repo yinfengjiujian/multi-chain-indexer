@@ -36,7 +36,8 @@ func buildChainBackgroundJobs(
 	scanner *evmscanner.EVMScanner,
 ) ([]bgJob, bool, error) {
 	var jobs []bgJob
-	alcClient, alcReady := buildAlchemyClientIfConfigured(target.Key, target.RPCTimeout)
+	providers := buildHistoryProviders(target.Key, target.RPCTimeout)
+	_, alcReady := providers.Get("alchemy")
 
 	// 1) 代币元数据自动补全 Worker（启动时幂等初始化 NATIVE -> ETH / 18）。
 	// 1) Token metadata enrichment worker (also seeds NATIVE -> ETH / 18 on startup).
@@ -54,12 +55,12 @@ func buildChainBackgroundJobs(
 		_ = tmWorker.Run(jobCtx)
 	})
 
-	// 2) 独立历史回填 Worker（支持 rpc_range 高度/时间区间 与 alchemy 精准全历史）。
-	// 2) Standalone dual-mode historical backfill worker.
+	// 2) 独立多链历史回填 Worker（支持 rpc_range 与任意已注册 HistoryProvider 插件）。
+	// 2) Standalone multi-chain historical backfill worker.
 	bfWorker := backfill.NewWorker(
 		st,
 		newEVMRPCHistoryAdapter(adapter, scanner),
-		alcClient,
+		providers,
 		st,
 		backfill.WorkerOptions{
 			ChainNetworkID: netID,

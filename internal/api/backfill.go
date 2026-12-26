@@ -8,11 +8,35 @@ import (
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
 )
 
-// WithAlchemyReady 注入各链网络是否已配置 Alchemy 历史 API 的布尔状态（不含敏感 Key）。
-// WithAlchemyReady records per-network Alchemy configuration booleans without exposing keys.
-func (s *Server) WithAlchemyReady(ready map[uint64]bool) *Server {
-	s.alchemyReady = ready
+// WithHistoryProviders 注入各链网络已注册的历史 API 提供方名称（如 alchemy / trongrid / helius）。
+// WithHistoryProviders records per-network ready history provider keys without exposing secrets.
+func (s *Server) WithHistoryProviders(providers map[uint64][]string) *Server {
+	s.historyProviders = providers
 	return s
+}
+
+// WithAlchemyReady 兼容便捷方法：将 alchemy 就绪布尔映射写入 historyProviders。
+// WithAlchemyReady is a convenience wrapper recording alchemy readiness per network.
+func (s *Server) WithAlchemyReady(ready map[uint64]bool) *Server {
+	out := make(map[uint64][]string, len(ready))
+	for netID, ok := range ready {
+		if ok {
+			out[netID] = []string{"alchemy"}
+		}
+	}
+	s.historyProviders = out
+	return s
+}
+
+// hasProvider 检查指定网络是否已配置某个历史 API 插件。
+// hasProvider reports whether mode is configured for chainNetworkID.
+func (s *Server) hasProvider(chainNetworkID uint64, mode string) bool {
+	for _, name := range s.historyProviders[chainNetworkID] {
+		if strings.EqualFold(name, mode) {
+			return true
+		}
+	}
+	return false
 }
 
 // registerBackfillRoutes 注册历史回填任务管理与配置状态查询接口。
@@ -39,19 +63,28 @@ func (s *Server) requireBackfill(w http.ResponseWriter, r *http.Request) (Networ
 	return target, true
 }
 
-// handleBackfillConfig 返回当前网络是否已配置 Alchemy API 环境变量（绝不回显 Key 或 URL）。
-// handleBackfillConfig reports whether Alchemy is configured for the active network.
+// handleBackfillConfig 返回当前网络的链类型与已就绪历史 API 提供方列表（绝不回显 Key 或 URL）。
+// handleBackfillConfig reports chain type and ready history providers for the active network.
 func (s *Server) handleBackfillConfig(w http.ResponseWriter, r *http.Request) {
 	target, ok := s.resolveNetwork(r)
 	if !ok {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown network"})
 		return
 	}
-	ready := s.alchemyReady[target.ChainNetworkID]
+	providers := s.historyProviders[target.ChainNetworkID]
+	if providers == nil {
+		providers = []string{}
+	}
+	chainType := ""
+	if target.Adapter != nil {
+		chainType = string(target.Adapter.ChainType())
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"network":         target.Network,
 		"chainNetworkId":  target.ChainNetworkID,
-		"alchemyReady":    ready,
+		"chainType":       chainType,
+		"alchemyReady":    s.hasProvider(target.ChainNetworkID, "alchemy"),
+		"providers":       providers,
 		"rpcRangeReady":   target.Adapter != nil,
 		"expectedEnvHint": "ALCHEMY_SEPOLIA_RPC_URL / ALCHEMY_MAINNET_RPC_URL",
 	})
@@ -103,9 +136,13 @@ func (s *Server) handleCreateBackfillJob(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	mode := model.BackfillMode(strings.TrimSpace(req.Mode))
-	if mode != model.BackfillModeRPCRange && mode != model.BackfillModeAlchemy {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mode must be rpc_range or alchemy"})
+	mode := model.BackfillMode(strings.ToLower(strings.TrimSpace(req.Mode)))
+	if mode == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mode is required (rpc_range or a configured history provider)"})
+		return
+	}
+	if mode != model.BackfillModeRPCRange && !s.hasProvider(target.ChainNetworkID, string(mode)) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "history provider not configured for this network: " + string(mode)})
 		return
 	}
 	if len(req.Addresses) == 0 {
@@ -148,25 +185,21 @@ func (s *Server) handleCreateBackfillJob(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "fromHeight must not exceed toHeight"})
 		return
 	}
-	if mode == model.BackfillModeAlchemy && !s.alchemyReady[target.ChainNetworkID] {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "alchemy API key not configured for this network (set ALCHEMY_*_RPC_URL)"})
-		return
-	}
 
 	cats := req.Categories
 	if len(cats) == 0 {
 		if mode == model.BackfillModeAlchemy {
 			cats = []string{"external", "internal", "erc20", "erc721"}
-		} else {
+		} else if mode == model.BackfillModeRPCRange {
 			cats = []string{"erc20", "erc721"}
 		}
 	}
 	taskKey := strings.TrimSpace(req.TaskKey)
 	if taskKey == "" {
-		if mode == model.BackfillModeAlchemy {
-			taskKey = "backfill_alchemy"
-		} else {
+		if mode == model.BackfillModeRPCRange {
 			taskKey = "backfill_rpc"
+		} else {
+			taskKey = "backfill_" + string(mode)
 		}
 	}
 

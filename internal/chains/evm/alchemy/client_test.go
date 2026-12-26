@@ -82,11 +82,11 @@ func TestGetAssetTransfersPaginationAndRetry(t *testing.T) {
 		t.Fatalf("unexpected page result: attempts=%d page=%+v", attempts.Load(), page)
 	}
 	eth := page.Transfers[0]
-	if eth.TokenAddress != model.NativeTokenAddress || eth.Amount.String() != "1000000000000000000" || eth.BlockHeight != 100 {
+	if eth.TokenAddress != model.NativeTokenAddress || eth.Amount.String() != "1000000000000000000" || eth.BlockHeight != 100 || eth.UniqueID != "tx" {
 		t.Fatalf("unexpected native item: %+v", eth)
 	}
 	usdc := page.Transfers[1]
-	if usdc.TokenAddress != "0xusdc" || usdc.Decimals != 6 || usdc.Amount.String() != "1000000" || usdc.Symbol != "USDC" {
+	if usdc.TokenAddress != "0xusdc" || usdc.Decimals != 6 || usdc.Amount.String() != "1000000" || usdc.Symbol != "USDC" || usdc.UniqueID != "3" {
 		t.Fatalf("unexpected erc20 item: %+v", usdc)
 	}
 }

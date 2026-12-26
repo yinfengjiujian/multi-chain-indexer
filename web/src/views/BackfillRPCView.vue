@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import StatusBadge from '@/components/StatusBadge.vue'
 import { useAuth } from '@/composables/useAuth'
@@ -8,17 +8,19 @@ import { useToast } from '@/composables/useToast'
 import {
   cancelBackfillJob,
   createBackfillJob,
+  fetchBackfillConfig,
   fetchBackfillJobs,
   fetchWatchedAddresses,
 } from '@/services/api'
 import { UnauthorizedError } from '@/services/http'
-import type { BackfillJob, WatchedAddress } from '@/types/indexer'
+import type { BackfillConfig, BackfillJob, WatchedAddress } from '@/types/indexer'
 
 const router = useRouter()
 const { signOut } = useAuth()
-const { refreshTick } = useIndexerData()
+const { refreshTick, tasks } = useIndexerData()
 const { showToast } = useToast()
 
+const cfg = ref<BackfillConfig | null>(null)
 const rangeMode = ref<'height' | 'time'>('time')
 const addressesText = ref('')
 const watchedList = ref<WatchedAddress[]>([])
@@ -26,15 +28,36 @@ const fromHeight = ref('')
 const toHeight = ref('')
 const fromTime = ref('')
 const toTime = ref('')
-const catERC20 = ref(true)
-const catERC721 = ref(true)
-const catNative = ref(false)
+const selectedCats = ref<string[]>(['erc20', 'erc721'])
 const taskKey = ref('backfill_rpc')
 
 const jobs = ref<BackfillJob[]>([])
 const loading = ref(false)
 const submitting = ref(false)
 const errorMsg = ref('')
+
+// 按链家族动态生成可选资产类别（EVM / TRON / Solana），避免前端写死单链协议。
+// Derive selectable asset categories dynamically from chainType.
+const categoryOptions = computed(() => {
+  switch (cfg.value?.chainType) {
+    case 'tron':
+      return [
+        { key: 'trc20', label: 'TRC-20 代币' },
+        { key: 'trx', label: '原生 TRX' },
+      ]
+    case 'solana':
+      return [
+        { key: 'spl', label: 'SPL Token' },
+        { key: 'sol', label: '原生 SOL' },
+      ]
+    default:
+      return [
+        { key: 'erc20', label: 'ERC-20 代币' },
+        { key: 'erc721', label: 'ERC-721 NFT' },
+        { key: 'native', label: '原生 ETH（较慢，建议小区间）' },
+      ]
+  }
+})
 
 async function handleAuthOrError(err: unknown) {
   if (err instanceof UnauthorizedError) {
@@ -49,10 +72,18 @@ async function loadData() {
   loading.value = true
   errorMsg.value = ''
   try {
-    const [jobRes, waRes] = await Promise.all([
+    const [cfgRes, jobRes, waRes] = await Promise.all([
+      fetchBackfillConfig(),
       fetchBackfillJobs('rpc_range'),
       fetchWatchedAddresses(),
     ])
+    const prevChain = cfg.value?.chainType
+    cfg.value = cfgRes
+    if (prevChain !== cfgRes.chainType) {
+      if (cfgRes.chainType === 'tron') selectedCats.value = ['trc20']
+      else if (cfgRes.chainType === 'solana') selectedCats.value = ['spl']
+      else selectedCats.value = ['erc20', 'erc721']
+    }
     jobs.value = jobRes.items ?? []
     watchedList.value = waRes.items ?? []
   } catch (err) {
@@ -81,10 +112,7 @@ async function handleSubmit() {
     errorMsg.value = '请至少填写一个目标地址'
     return
   }
-  const categories: string[] = []
-  if (catERC20.value) categories.push('erc20')
-  if (catERC721.value) categories.push('erc721')
-  if (catNative.value) categories.push('native')
+  const categories = [...selectedCats.value]
   if (categories.length === 0) {
     errorMsg.value = '请至少选择一种资产类别'
     return
@@ -224,17 +252,40 @@ onMounted(() => {
         </div>
       </template>
 
-      <div class="field" style="min-width: 150px">
+      <div class="field" style="min-width: 190px">
         <label for="rpcTaskKey">写入任务标识 (task_key)</label>
-        <input id="rpcTaskKey" v-model="taskKey" placeholder="backfill_rpc" />
+        <input id="rpcTaskKey" v-model="taskKey" list="liveTaskKeys" placeholder="backfill_rpc" />
+        <datalist id="liveTaskKeys">
+          <option value="backfill_rpc" />
+          <option v-for="t in tasks" :key="t.taskKey" :value="t.taskKey" />
+        </datalist>
       </div>
+    </div>
+
+    <div
+      style="margin-bottom: 12px; padding: 10px 12px; border-radius: 6px; background: #ecfdf5; border: 1px solid #10b981; color: #065f46; font-size: 12.5px; line-height: 1.55"
+    >
+      <strong>✓ 已开启自动去重：</strong>入库前会自动按 <code>(tx_hash, event_index)</code> 与所有实时任务已扫数据比对，<strong>同一笔交易不会重复存储</strong>。保持 <code>backfill_rpc</code> 即可清晰追溯来源；也可一键选择对应实时任务名：
+      <span v-if="tasks.length" class="cell-inline" style="margin-top: 6px; display: inline-flex; flex-wrap: wrap; gap: 6px">
+        <button type="button" class="mini-btn" @click="taskKey = 'backfill_rpc'">backfill_rpc（推荐追溯）</button>
+        <button
+          v-for="t in tasks"
+          :key="t.taskKey"
+          type="button"
+          class="mini-btn"
+          @click="taskKey = t.taskKey"
+        >
+          {{ t.taskKey }}
+        </button>
+      </span>
     </div>
 
     <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px">
       <div class="cell-inline" style="gap: 16px; font-size: 13px">
-        <label class="toggle"><input v-model="catERC20" type="checkbox" /> ERC-20 代币</label>
-        <label class="toggle"><input v-model="catERC721" type="checkbox" /> ERC-721 NFT</label>
-        <label class="toggle"><input v-model="catNative" type="checkbox" /> 原生 ETH（较慢，建议小区间）</label>
+        <label v-for="opt in categoryOptions" :key="opt.key" class="toggle">
+          <input v-model="selectedCats" :value="opt.key" type="checkbox" />
+          {{ opt.label }}
+        </label>
       </div>
       <button type="submit" class="primary" :disabled="submitting">
         {{ submitting ? '创建中...' : '启动 RPC 区间补历史' }}

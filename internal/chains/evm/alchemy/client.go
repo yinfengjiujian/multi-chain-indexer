@@ -352,15 +352,12 @@ func parseAssetTransfersResponse(raw []byte) (PageResult, error) {
 			}
 		}
 
-		uid := strings.TrimSpace(tr.UniqueID)
-		if uid == "" {
-			uid = fmt.Sprintf("alchemy:%s:%s", cat, tr.BlockNum)
-		}
+		eventIdx := canonicalEventIndex(cat, tr.UniqueID)
 
 		items = append(items, TransferItem{
 			BlockHeight:  height,
 			TxHash:       strings.ToLower(strings.TrimSpace(tr.Hash)),
-			UniqueID:     "alc:" + uid,
+			UniqueID:     eventIdx,
 			From:         strings.ToLower(strings.TrimSpace(tr.From)),
 			To:           strings.ToLower(strings.TrimSpace(tr.To)),
 			Category:     cat,
@@ -375,6 +372,31 @@ func parseAssetTransfersResponse(raw []byte) (PageResult, error) {
 		Transfers: items,
 		PageKey:   strings.TrimSpace(rpcResp.Result.PageKey),
 	}, nil
+}
+
+// canonicalEventIndex 将 Alchemy uniqueId 归一化为与实时 RPC 扫描一致的 event_index，实现自动去重。
+// canonicalEventIndex maps Alchemy uniqueId to the same event_index format used by live RPC scanning.
+func canonicalEventIndex(category, uniqueID string) string {
+	// 外层原生 ETH 转账与 native_transfer@v1 统一使用 "tx"。
+	// Outer native ETH sends share "tx" with native_transfer@v1.
+	if category == "external" {
+		return "tx"
+	}
+	uid := strings.TrimSpace(uniqueID)
+	// 标准日志类（erc20 / erc721）的 uniqueId 形如 "0x...:log:3"，提取真实十进制 logIndex。
+	// Extract the decimal logIndex from Alchemy log uniqueIds (e.g., "0x...:log:3").
+	if idx := strings.LastIndex(uid, ":log:"); idx >= 0 {
+		logIdx := strings.TrimSpace(uid[idx+len(":log:"):])
+		if logIdx != "" {
+			return logIdx
+		}
+	}
+	// internal 内部转账等无标准日志序号的记录保留 alc: 前缀，由存储层按业务五元组兜底去重。
+	// Keep the alc: prefix for non-log items (e.g., internal transfers); store falls back to tuple dedup.
+	if uid == "" {
+		return "alc:" + category
+	}
+	return "alc:" + uid
 }
 
 // parseHexUint64 解析可选的 0x 十六进制无符号整数，失败时返回 0。

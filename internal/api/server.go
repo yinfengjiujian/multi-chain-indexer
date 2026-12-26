@@ -86,9 +86,9 @@ type Server struct {
 	// 可选历史回填任务存储（支持 RPC 区间与 Alchemy 双模式）。
 	// Optional historical backfill job store.
 	backfill ports.BackfillStore
-	// 记录每个网络是否已配置 Alchemy API Key（仅存布尔状态，绝不暴露 URL）。
-	// Flags whether an Alchemy URL is configured per network (booleans only).
-	alchemyReady map[uint64]bool
+	// 记录每个网络已注册的历史 API 提供方名称列表（仅含名称，绝不暴露 URL 或密钥）。
+	// Registered history API provider names per network (never exposes secrets).
+	historyProviders map[uint64][]string
 	// 默认链的 RPC 适配器（查询链头计算延迟）。
 	// Default chain RPC adapter.
 	adapter ports.ChainAdapter
@@ -249,13 +249,19 @@ func (s *Server) handleChains(w http.ResponseWriter, _ *http.Request) {
 	type chainDTO struct {
 		ChainNetworkID uint64 `json:"chainNetworkId"`
 		Network        string `json:"network"`
+		ChainType      string `json:"chainType,omitempty"`
 		IsDefault      bool   `json:"isDefault"`
 	}
 	items := make([]chainDTO, 0, len(s.networks))
 	for i, n := range s.networks {
+		ct := ""
+		if n.Adapter != nil {
+			ct = string(n.Adapter.ChainType())
+		}
 		items = append(items, chainDTO{
 			ChainNetworkID: n.ChainNetworkID,
 			Network:        n.Network,
+			ChainType:      ct,
 			IsDefault:      i == 0,
 		})
 	}

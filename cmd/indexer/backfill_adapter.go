@@ -129,44 +129,46 @@ func (a *evmRPCHistoryAdapter) ScanRange(ctx context.Context, fromHeight, toHeig
 	return records, nil
 }
 
-// alchemyEngineAdapter 将 chains/evm/alchemy.Client 适配为 backfill.AlchemyClient 接口。
-// alchemyEngineAdapter adapts alchemy.Client to backfill.AlchemyClient.
-type alchemyEngineAdapter struct {
+// alchemyHistoryProvider 将 chains/evm/alchemy.Client 适配为跨链 backfill.HistoryProvider 插件。
+// alchemyHistoryProvider adapts alchemy.Client to the chain-agnostic backfill.HistoryProvider contract.
+type alchemyHistoryProvider struct {
 	// 底层 Alchemy 限速客户端。
 	// Rate-limited Alchemy API client.
 	client *alchemy.Client
 }
 
-// FetchAssetTransfers 调用 alchemy_getAssetTransfers 并转换为引擎层分页结构。
-// FetchAssetTransfers fetches one page from Alchemy and converts it to backfill.AlchemyPage.
-func (a alchemyEngineAdapter) FetchAssetTransfers(
-	ctx context.Context,
-	fromBlock, toBlock uint64,
-	fromAddr, toAddr string,
-	categories []string,
-	pageKey string,
-) (backfill.AlchemyPage, error) {
+// Name 返回插件名称 "alchemy"。
+// Name returns the provider key "alchemy".
+func (a alchemyHistoryProvider) Name() string { return string(model.BackfillModeAlchemy) }
+
+// ChainType 返回所属链家族 evm。
+// ChainType returns evm.
+func (a alchemyHistoryProvider) ChainType() model.ChainType { return model.ChainTypeEVM }
+
+// FetchTransfers 调用 alchemy_getAssetTransfers 并转换为跨链 HistoryPage 结构。
+// FetchTransfers fetches one page from Alchemy and converts it into backfill.HistoryPage.
+func (a alchemyHistoryProvider) FetchTransfers(ctx context.Context, q backfill.HistoryQuery) (backfill.HistoryPage, error) {
 	page, err := a.client.GetAssetTransfers(ctx, alchemy.TransferQuery{
-		FromBlock:   fromBlock,
-		ToBlock:     toBlock,
-		FromAddress: fromAddr,
-		ToAddress:   toAddr,
-		Categories:  categories,
-		PageKey:     pageKey,
+		FromBlock:   q.FromBlock,
+		ToBlock:     q.ToBlock,
+		FromAddress: q.FromAddr,
+		ToAddress:   q.ToAddr,
+		Categories:  q.Categories,
+		PageKey:     q.PageKey,
 	})
 	if err != nil {
-		return backfill.AlchemyPage{}, err
+		return backfill.HistoryPage{}, err
 	}
-	items := make([]backfill.AlchemyTransfer, 0, len(page.Transfers))
+	items := make([]backfill.HistoryTransfer, 0, len(page.Transfers))
 	for _, tr := range page.Transfers {
 		raw := "0"
 		if tr.Amount != nil {
 			raw = tr.Amount.String()
 		}
-		items = append(items, backfill.AlchemyTransfer{
+		items = append(items, backfill.HistoryTransfer{
 			BlockHeight:  tr.BlockHeight,
 			TxHash:       tr.TxHash,
-			UniqueID:     tr.UniqueID,
+			EventIndex:   tr.UniqueID,
 			From:         tr.From,
 			To:           tr.To,
 			Category:     tr.Category,
@@ -177,7 +179,7 @@ func (a alchemyEngineAdapter) FetchAssetTransfers(
 			Timestamp:    tr.Timestamp,
 		})
 	}
-	return backfill.AlchemyPage{Transfers: items, PageKey: page.PageKey}, nil
+	return backfill.HistoryPage{Transfers: items, PageKey: page.PageKey}, nil
 }
 
 // resolveAlchemyURL 从环境变量严格按网络读取对应的 Alchemy RPC URL（绝不做跨网兜底，也不打印或返回给前端）。
@@ -200,19 +202,19 @@ func resolveAlchemyURL(network string) string {
 	return ""
 }
 
-// buildAlchemyClientIfConfigured 在对应环境变量存在时构造限速 Alchemy 客户端。
-// buildAlchemyClientIfConfigured constructs a rate-limited Alchemy client when configured.
-func buildAlchemyClientIfConfigured(network string, timeout time.Duration) (backfill.AlchemyClient, bool) {
-	url := resolveAlchemyURL(network)
-	if url == "" {
-		return nil, false
+// buildHistoryProviders 为指定网络构建可插拔的历史 API 注册表（当前 EVM 仅挂载 alchemy；后续 TRON/Solana 挂载 trongrid/helius）。
+// buildHistoryProviders constructs a HistoryProviderRegistry populated for the given network.
+func buildHistoryProviders(network string, timeout time.Duration) *backfill.HistoryProviderRegistry {
+	reg := backfill.NewHistoryProviderRegistry()
+	if url := resolveAlchemyURL(network); url != "" {
+		cli := alchemy.NewClient(url, alchemy.Options{
+			Timeout:     timeout,
+			MinInterval: 650 * time.Millisecond,
+			MaxRetries:  3,
+		})
+		_ = reg.Register(alchemyHistoryProvider{client: cli})
 	}
-	cli := alchemy.NewClient(url, alchemy.Options{
-		Timeout:     timeout,
-		MinInterval: 650 * time.Millisecond,
-		MaxRetries:  3,
-	})
-	return alchemyEngineAdapter{client: cli}, true
+	return reg
 }
 
 // parseBackfillCategories 解析 rpc_range 任务勾选的资产类别。

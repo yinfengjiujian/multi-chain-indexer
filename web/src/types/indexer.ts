@@ -153,7 +153,9 @@ export interface FailedEvent {
 export interface BackfillConfig {
   network: string
   chainNetworkId: number
+  chainType?: 'evm' | 'tron' | 'solana' | string
   alchemyReady: boolean
+  providers?: string[]
   rpcRangeReady: boolean
   expectedEnvHint: string
 }

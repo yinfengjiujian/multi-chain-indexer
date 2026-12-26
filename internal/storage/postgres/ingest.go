@@ -306,6 +306,45 @@ func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint
 			if tr.Amount != nil {
 				amountStr = tr.Amount.String()
 			}
+
+			// 历史回填模式（updateCursor=false）：自动与任意实时任务已入库的同一笔转账去重，绝不重复存储。
+			// Backfill mode (!updateCursor): skip transfers already ingested by any live task.
+			if !updateCursor {
+				var exists bool
+				if strings.HasPrefix(tr.EventIndex, "alc:") {
+					if err := tx.QueryRow(ctx,
+						`SELECT EXISTS (
+						     SELECT 1 FROM chain_transfer
+						     WHERE chain_network_id = $1
+						       AND transaction_id = $2
+						       AND token_id = $3
+						       AND from_address = $4
+						       AND to_address = $5
+						       AND amount = $6
+						       AND transfer_type = $7
+						 )`,
+						int64(chainNetworkID), txID, tokenID, tr.FromAddress, tr.ToAddress, amountStr, string(tr.TransferType),
+					).Scan(&exists); err != nil {
+						return fmt.Errorf("check backfill tuple dup %s#%s: %w", tr.TxHash, tr.EventIndex, err)
+					}
+				} else {
+					if err := tx.QueryRow(ctx,
+						`SELECT EXISTS (
+						     SELECT 1 FROM chain_transfer
+						     WHERE chain_network_id = $1
+						       AND transaction_id = $2
+						       AND event_index = $3
+						 )`,
+						int64(chainNetworkID), txID, tr.EventIndex,
+					).Scan(&exists); err != nil {
+						return fmt.Errorf("check backfill event dup %s#%s: %w", tr.TxHash, tr.EventIndex, err)
+					}
+				}
+				if exists {
+					continue
+				}
+			}
+
 			// 依赖联合唯一约束 + ON CONFLICT DO NOTHING 实现重复扫描天然幂等防重。
 			// Rely on the composite unique constraint and ON CONFLICT DO NOTHING for idempotency.
 			if _, err := tx.Exec(ctx,

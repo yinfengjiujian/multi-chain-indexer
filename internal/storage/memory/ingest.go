@@ -228,6 +228,11 @@ func (m *IngestMemoryStore) saveBatch(chainNetworkID uint64, blocks []model.RawB
 			if _, exists := m.transfers[k]; exists {
 				continue
 			}
+			// 历史回填模式（!updateCursor）：与任意已入库的实时任务转账自动合并去重。
+			// Backfill mode (!updateCursor): skip transfers already ingested by any live task.
+			if !updateCursor && m.hasDuplicateTransferLocked(chainNetworkID, rec.Transfer) {
+				continue
+			}
 			cp := *rec.Transfer
 			if rec.Transfer.Amount != nil {
 				cp.Amount = new(big.Int).Set(rec.Transfer.Amount)
@@ -441,6 +446,33 @@ func memoryTokenType(t model.TransferType) string {
 	default:
 		return "ERC20"
 	}
+}
+
+// hasDuplicateTransferLocked 判断回填记录是否已存在于任意实时任务中（与 PG 语义对齐）。
+// hasDuplicateTransferLocked reports whether a backfill transfer already exists under any task.
+func (m *IngestMemoryStore) hasDuplicateTransferLocked(chainNetworkID uint64, tr *model.DecodedTransfer) bool {
+	isAlc := strings.HasPrefix(tr.EventIndex, "alc:")
+	for _, row := range m.transferRows {
+		if row.Transfer.ChainNetworkID != chainNetworkID || row.Transfer.TxHash != tr.TxHash {
+			continue
+		}
+		if !isAlc {
+			if row.Transfer.EventIndex == tr.EventIndex {
+				return true
+			}
+			continue
+		}
+		amtMatch := (row.Transfer.Amount == nil && tr.Amount == nil) ||
+			(row.Transfer.Amount != nil && tr.Amount != nil && row.Transfer.Amount.Cmp(tr.Amount) == 0)
+		if row.Transfer.TokenAddress == tr.TokenAddress &&
+			row.Transfer.FromAddress == tr.FromAddress &&
+			row.Transfer.ToAddress == tr.ToAddress &&
+			row.Transfer.TransferType == tr.TransferType &&
+			amtMatch {
+			return true
+		}
+	}
+	return false
 }
 
 // Close 为空操作。

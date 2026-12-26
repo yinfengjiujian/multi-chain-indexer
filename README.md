@@ -124,6 +124,12 @@ docker compose config -q
 - `ALCHEMY_SEPOLIA_RPC_URL`：仅用于 Sepolia 测试网全历史回填（留空则仅禁用 Alchemy 页面提交）。
 - `ALCHEMY_MAINNET_RPC_URL`：仅用于 Ethereum 主网全历史回填（与测试网严格隔离，无跨网兜底）。
 
+### 补历史自动去重说明
+
+两种回填模式在 `SaveBackfillBatch` 入库前**都会自动与实时扫描已入库的数据合并去重**（不重复存储同一笔转账，同时保留 `task_key` 用于来源追溯）：
+- **标准日志 / 原生转账（RPC 区间 & Alchemy `external`/`erc20`/`erc721`）**：Alchemy 的 `uniqueId` 自动归一化为真实 `logIndex` 或 `"tx"`，跨任务按 `(chain_network_id, transaction_id, event_index)` 自动去重。
+- **内部转账等无标准日志序号记录（`alc:` 前缀）**：按 `(chain_network_id, transaction_id, token_id, from_address, to_address, amount, transfer_type)` 业务五元组自动兜底去重。
+
 ---
 
 ## 设计文档

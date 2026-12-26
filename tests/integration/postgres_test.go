@@ -357,4 +357,28 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 	if err != nil || doneBF.Status != model.BackfillStatusCompleted || doneBF.InsertedCount != 1 {
 		t.Fatalf("unexpected completed backfill job: %+v err=%v", doneBF, err)
 	}
+
+	// 验证跨 task_key 自动去重：实时任务 it_erc20 已存 0xtx1#0，回填任务分别用规范序号和 alc: 五元组写入均必须被自动跳过。
+	// Verify cross-task backfill deduplication for both canonical event_index and alc: tuple matches.
+	if err := st.SaveBackfillBatch(ctx, netID, blocks[:1], []model.TaskCommit{{
+		TaskKey: "it_bf_dup",
+		Records: []model.DecodedRecord{
+			{Kind: "erc20_transfer", Transfer: &model.DecodedTransfer{
+				ChainNetworkID: netID, BlockHeight: 100, TxHash: "0xtx1", EventIndex: "0",
+				TokenAddress: "0xtok1", FromAddress: "0xa", ToAddress: "0xb", Amount: hugeAmount,
+				TransferType: model.TransferTypeToken, DecoderName: "erc20_transfer", DecoderVersion: "v1",
+			}},
+			{Kind: "alchemy_erc20", Transfer: &model.DecodedTransfer{
+				ChainNetworkID: netID, BlockHeight: 100, TxHash: "0xtx1", EventIndex: "alc:legacy:0",
+				TokenAddress: "0xtok1", FromAddress: "0xa", ToAddress: "0xb", Amount: hugeAmount,
+				TransferType: model.TransferTypeToken, DecoderName: "alchemy_erc20", DecoderVersion: "v1",
+			}},
+		},
+	}}); err != nil {
+		t.Fatalf("dedup SaveBackfillBatch failed: %v", err)
+	}
+	var dupCount int
+	if err := cleanupPool.QueryRow(ctx, `SELECT COUNT(*) FROM chain_transfer WHERE chain_network_id = $1 AND task_key = 'it_bf_dup'`, int64(netID)).Scan(&dupCount); err != nil || dupCount != 0 {
+		t.Fatalf("expected 0 duplicate backfill rows under it_bf_dup, got %d err=%v", dupCount, err)
+	}
 }
