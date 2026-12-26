@@ -70,7 +70,7 @@ tron_key_state="未配置"
 [[ -n "${ALCHEMY_MAINNET_RPC_URL:-}" ]] && alc_main_state="已配置"
 [[ -n "${TRON_MAINNET_RPC_URL:-}" ]] && tron_main_state="已配置"
 [[ -n "${TRON_MAINNET_API_KEY:-}" ]] && tron_key_state="已配置"
-echo "[INFO] 环境=production | 模式=${MODE} | 后端=:8080"
+echo "[INFO] 环境=production | 模式=${MODE} | 后端=:28080"
 echo "[INFO] ETH Mainnet=${eth_main_state} | Alchemy Mainnet=${alc_main_state} | TRON Mainnet=${tron_main_state} | TRON API Key=${tron_key_state}"
 
 # 生产构建：Go 独立二进制 + 前端静态资源 web/dist。
@@ -90,7 +90,7 @@ if [[ "$SKIP_BUILD" == false ]]; then
 fi
 
 if [[ "$MODE" != "indexer" ]]; then
-  echo "[INFO] 前端静态产物已就绪: $ROOT_DIR/web/dist（生产建议通过 Nginx / Caddy 托管并反代 /api /healthz /metrics 至 :8080）"
+  echo "[INFO] 前端静态产物已就绪: $ROOT_DIR/web/dist（生产建议通过 Nginx / Caddy 托管并反代 /api /healthz /metrics 至 :28080）"
 fi
 
 # 可选：--preview 参数下同时拉起 vite preview 供内网快速验收。

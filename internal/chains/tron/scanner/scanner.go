@@ -5,6 +5,7 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+	"sync"
 
 	tronaddr "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/tron/address"
 	tronclient "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/tron/client"
@@ -44,12 +45,45 @@ type TRONScanner struct {
 	// 扫描器参数配置。
 	// Scanner options.
 	opts Options
+	// 互斥锁保护最近区块缓存（避免 FetchBlocks 与 FetchEvents 对同一块重复发 getblockbynum）。
+	// Mutex guarding the small recent-block cache shared between FetchBlocks and FetchEvents.
+	mu sync.Mutex
+	// 最近拉取的完整区块缓存（按高度索引，最多保留 16 块防止内存增长）。
+	// Bounded recent full-block cache keyed by height (max 16 blocks).
+	recentBlocks map[uint64]tronclient.Block
 }
 
 // NewTRONScanner 创建 TRON 区块与事件扫描器实例。
 // NewTRONScanner constructs a TRONScanner.
 func NewTRONScanner(client BlockFetcher, opts Options) *TRONScanner {
-	return &TRONScanner{client: client, opts: opts}
+	return &TRONScanner{
+		client:       client,
+		opts:         opts,
+		recentBlocks: make(map[uint64]tronclient.Block, 16),
+	}
+}
+
+// getBlockCached 优先复用 FetchBlocks 刚拉取的区块，未命中时再调用节点 getblockbynum。
+// getBlockCached returns a recently fetched block from cache or loads it from the node.
+func (s *TRONScanner) getBlockCached(ctx context.Context, h uint64) (tronclient.Block, error) {
+	s.mu.Lock()
+	if blk, ok := s.recentBlocks[h]; ok {
+		s.mu.Unlock()
+		return blk, nil
+	}
+	s.mu.Unlock()
+
+	blk, err := s.client.GetBlockByNum(ctx, h)
+	if err != nil {
+		return tronclient.Block{}, err
+	}
+	s.mu.Lock()
+	if len(s.recentBlocks) >= 16 {
+		clear(s.recentBlocks)
+	}
+	s.recentBlocks[h] = blk
+	s.mu.Unlock()
+	return blk, nil
 }
 
 // FetchBlocks 按高度闭区间拉取波场规范区块摘要（时间戳转为秒）。
@@ -63,7 +97,7 @@ func (s *TRONScanner) FetchBlocks(ctx context.Context, fromHeight, toHeight uint
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		blk, err := s.client.GetBlockByNum(ctx, h)
+		blk, err := s.getBlockCached(ctx, h)
 		if err != nil {
 			return nil, err
 		}
@@ -91,7 +125,7 @@ func (s *TRONScanner) FetchEvents(ctx context.Context, plan model.QueryPlan) ([]
 		}
 		var blockHash string
 		if wantNative {
-			blk, err := s.client.GetBlockByNum(ctx, h)
+			blk, err := s.getBlockCached(ctx, h)
 			if err != nil {
 				return nil, err
 			}

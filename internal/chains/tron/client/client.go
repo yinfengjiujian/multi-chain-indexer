@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,10 @@ var (
 	_ ports.ChainAdapter            = (*Client)(nil)
 	_ ports.FinalizedHeightProvider = (*Client)(nil)
 )
+
+// tronSuspendedRE 匹配 TronGrid 429 JSON 错误体中的 "suspended for 30 s" 冷却秒数。
+// tronSuspendedRE matches TronGrid's non-standard JSON cooldown message ("suspended for N s").
+var tronSuspendedRE = regexp.MustCompile(`suspended for (\d+)\s*s`)
 
 // Options 配置波场 HTTP 客户端的超时、重试与可选 TronGrid API Key。
 // Options configures timeouts, retries, and optional TronGrid API key authentication.
@@ -383,7 +388,7 @@ func (c *Client) postJSON(ctx context.Context, path string, reqBody any, dst any
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("%w: tron %s returned HTTP %d", coreerrors.ErrRetryable, path, resp.StatusCode)
 			if attempt < c.opts.MaxRetries {
-				delay := c.retryDelay(resp.Header.Get("Retry-After"), attempt)
+				delay := c.retryDelay(resp.Header.Get("Retry-After"), body, attempt)
 				if sleepErr := sleepBackoff(ctx, delay); sleepErr != nil {
 					return sleepErr
 				}
@@ -424,14 +429,25 @@ func (c *Client) waitRateLimit(ctx context.Context) error {
 	return nil
 }
 
-// retryDelay 优先解析 HTTP Retry-After（整数秒），否则回退为指数退避并受 MaxDelay 封顶。
-// retryDelay prefers an integer-seconds Retry-After header, otherwise uses capped exponential backoff.
-func (c *Client) retryDelay(retryAfter string, attempt int) time.Duration {
+// retryDelay 优先解析 HTTP Retry-After（整数秒），其次识别 TronGrid 响应体中的 "suspended for N s"，最后回退指数退避。
+// retryDelay prefers Retry-After header, then TronGrid's "suspended for N s" body hint, then capped exponential backoff.
+func (c *Client) retryDelay(retryAfter string, body []byte, attempt int) time.Duration {
 	if raw := strings.TrimSpace(retryAfter); raw != "" {
 		if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
 			d := time.Duration(secs) * time.Second
 			if d > c.opts.MaxDelay {
 				return c.opts.MaxDelay
+			}
+			return d
+		}
+	}
+	if m := tronSuspendedRE.FindSubmatch(body); len(m) == 2 {
+		if secs, err := strconv.Atoi(string(m[1])); err == nil && secs > 0 {
+			d := time.Duration(secs+1) * time.Second
+			// TronGrid 冷却提示最多封顶 35s，确保等完后一次重试成功。
+			// Cap TronGrid's explicit suspension wait at 35s so the retry clears the cooldown.
+			if d > 35*time.Second {
+				return 35 * time.Second
 			}
 			return d
 		}

@@ -65,4 +65,10 @@ func TestClientRateLimitAndRetryAfter(t *testing.T) {
 	if elapsed := time.Since(t0); elapsed < 50*time.Millisecond {
 		t.Fatalf("expected MinInterval pacing >=50ms, got %s", elapsed)
 	}
+
+	// 验证 TronGrid JSON 响应体中的 "suspended for N s" 会被识别为等待 N+1 秒。
+	// Verify TronGrid's JSON "suspended for N s" body hint is parsed with +1s safety margin.
+	if got := cli.retryDelay("", []byte(`{"Error":"The user exceeds the frequency limit(500), and the query server is suspended for 30 s"}`), 0); got != 31*time.Second {
+		t.Fatalf("expected 31s from suspended body hint, got %s", got)
+	}
 }

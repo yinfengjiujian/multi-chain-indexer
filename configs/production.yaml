@@ -30,9 +30,9 @@ database:
   conn_max_lifetime: 30m
 
 server:
-  # 生产 HTTP API 监听端口（建议通过 Nginx / Caddy 反代并开启 HTTPS）
-  # Production HTTP API listen address (terminate TLS behind Nginx / Caddy).
-  addr: ":8080"
+  # 生产 HTTP API 监听端口（避开常见 8080 端口冲突；建议通过 Nginx / Caddy 反代并开启 HTTPS）
+  # Production HTTP API listen address (avoids common 8080 conflicts; terminate TLS behind Nginx / Caddy).
+  addr: ":28080"
   # 读取 HTTP 请求超时时间
   # HTTP request read timeout.
   read_timeout: 10s
@@ -60,7 +60,7 @@ chains:
     adapter: evm
     # 默认关闭；确认 .env.production 已配好独立生产库和商业 RPC 后再改 true
     # Disabled by default; set true only after verifying production DB and commercial RPC.
-    enabled: false
+    enabled: true
     # 主 RPC 节点（从环境变量注入，推荐使用商业节点）
     # Primary RPC endpoint injected via env var (commercial node recommended).
     rpc_url: ${ETH_MAINNET_RPC_URL}
@@ -85,10 +85,10 @@ chains:
     max_reorg_depth: 64
     # 单轮最多同步区块数（若使用 Alchemy 免费档需调为 10；付费档可用 50）
     # Maximum blocks synced per cycle (set to 10 on Alchemy Free tier).
-    batch_size: 20
+    batch_size: 10
     # 单次 JSON-RPC Batch 拉取区块头上限
     # Maximum headers fetched per JSON-RPC batch call.
-    header_batch_size: 20
+    header_batch_size: 10
     # 追平后轮询间隔（以太坊约 12s 一块）
     # Polling interval when caught up (~12s block time on Ethereum).
     poll_interval: 12s
@@ -142,7 +142,7 @@ chains:
     adapter: tron
     # 默认关闭；确认 .env.production 已配好 TRON_MAINNET_RPC_URL 与 TRON_MAINNET_API_KEY 后再改 true
     # Disabled by default; set true after configuring TRON_MAINNET_RPC_URL and TRON_MAINNET_API_KEY.
-    enabled: false
+    enabled: true
     # 波场主网 HTTP API（如 https://api.trongrid.io 或私有全节点）
     # TRON mainnet HTTP API URL (e.g., https://api.trongrid.io or dedicated node).
     rpc_url: ${TRON_MAINNET_RPC_URL}
@@ -161,15 +161,36 @@ chains:
     # 最大自动分叉回滚深度
     # Maximum automatic fork rollback depth.
     max_reorg_depth: 64
-    # 单轮最多同步区块数（波场主网 3 秒一块，交易量较大，建议小批次平滑追块）
-    # Max blocks per cycle (TRON mainnet produces 1 block / 3s).
-    batch_size: 5
+    # ==========================================================================
+    # 重要参数说明（免费 Key 验证 vs 正式生产上线）：
+    #   1. 当前配置（batch_size: 1 / poll_interval: 35s）：
+    #      - 专用于 TronGrid 免费 Key 下验证程序链路 OK（拉取真实主网 TRX + TRC-20）。
+    #      - 原因：主网单块约 400KB / 400+ 笔交易，免费 Key 调 gettransactioninfobyblocknum
+    #        极易触发 HTTP 429（"exceeds the frequency limit(500), suspended for 30 s"）。
+    #      - 设为 1 块 / 35 秒可避开 30 秒冷却，验证程序解码与入库，但无法追平 3s/块 的实时速度。
+    #   2. 正式生产上线怎么改：
+    #      - 必须升级为付费 TronGrid Pro 套餐，或购买商业波场节点（QuickNode / GetBlock /
+    #        Chainstack / Ankr），或自建 java-tron 全节点（约 32~64GB 内存 + 2TB+ SSD）。
+    #      - 更换高额度节点后，建议调整为：
+    #          batch_size: 5       （追平阶段可设 5~10，平滑消费每块 400+ 笔回执）
+    #          poll_interval: 3s   （波场约 3 秒一块；若想省一点请求可设 6s）
+    #      - 同时记得在 .env.production 为主网使用独立 API Key，不要与测试网共用！
+    # Tuning note (free-tier verification vs production):
+    #   - Current batch_size: 1 / poll_interval: 35s avoids TronGrid free-tier 30s suspension
+    #     so you can verify live mainnet TRX + TRC-20 ingestion; it will lag behind 3s blocks.
+    #   - For real production, upgrade to TronGrid Pro / QuickNode / GetBlock / Chainstack
+    #     or a dedicated java-tron node, use a dedicated API key, and raise to:
+    #       batch_size: 5 (5~10 for catch-up), poll_interval: 3s~6s.
+    # ==========================================================================
+    # 单轮最多同步区块数（免费 Key 验证设为 1；正式付费节点建议改为 5~10）
+    # Max blocks per cycle (1 for free-key verification; 5~10 on paid/dedicated nodes).
+    batch_size: 1
     # 兼容占位字段（校验要求 > 0）
     # Compatibility placeholder (must be > 0).
     header_batch_size: 5
-    # 追平后轮询间隔
-    # Polling interval when caught up.
-    poll_interval: 6s
+    # 轮询间隔（仅开原生 TRX 时 12s 可稳定跑免费 Key；开启全量 TRC-20 且换付费节点后建议改为 3s~6s）
+    # Poll interval (12s works for TRX-only free-key checks; 3s~6s on paid/dedicated nodes with TRC-20 enabled).
+    poll_interval: 12s
     # 单次 HTTP 请求超时时间
     # Per-request HTTP timeout.
     rpc_timeout: 15s
@@ -180,7 +201,13 @@ chains:
     # Attached indexing tasks.
     tasks:
       # 全量 TRC-20 代币转账（Base58 大小写保留，chain_token.token_type='TRC20'）
+      # 注意：TronGrid 免费 Key 对主网 /wallet/gettransactioninfobyblocknum 限频极严（易触发 suspended for 30 s），
+      #       因此免费 Key 验证阶段暂设为 false，仅验证原生 TRX 入库。
+      #       正式上生产接入 TronGrid Pro / QuickNode / GetBlock / Chainstack 或私有全节点后，
+      #       请将此项改回 true，并将上方 batch_size 调为 5~10、poll_interval 调为 3s~6s！
       # Full TRC-20 token transfers (case-sensitive Base58, token_type='TRC20').
+      # Disabled under TronGrid free tier because mainnet /wallet/gettransactioninfobyblocknum hits 30s 429 cooldowns.
+      # Re-enable (true) after upgrading to a paid/dedicated TRON node, with batch_size: 5~10 and poll_interval: 3s~6s.
       - task_key: tron_mainnet_trc20_all
         decoder: trc20_transfer
         decoder_version: v1
@@ -189,7 +216,7 @@ chains:
         # 0 = 首次无游标时从最新固化安全块起步；> 0 = 从指定高度起步
         # 0 starts from latest solidified head; > 0 starts from that height (first run only).
         start_block: 0
-        enabled: true
+        enabled: false
 
       # 全量原生 TRX 转账（单位 sun，chain_token 自动初始化 NATIVE -> TRX / 6）
       # Full native TRX transfers (sun units, NATIVE -> TRX / 6).

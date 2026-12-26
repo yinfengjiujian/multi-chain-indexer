@@ -23,3 +23,11 @@ AGENTS.md
 # Local architecture and data spec docs (do not commit to GitHub)
 docs/ARCHITECTURE_DESIGN.md
 docs/DATA_MODEL_SPEC.md
+
+# 本地截图与图片目录（不提交到 GitHub）
+# Local screenshots and images under docs (do not commit to GitHub)
+docs/picture/
+docs/**/*.png
+docs/**/*.jpg
+docs/**/*.jpeg
+docs/**/*.webp

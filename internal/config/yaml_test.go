@@ -19,6 +19,8 @@ func TestLoadYAMLRepoConfigs(t *testing.T) {
 	t.Setenv("TEST_DATABASE_DSN", "postgres://user:pass@127.0.0.1:15432/test?sslmode=disable")
 	t.Setenv("SEPOLIA_RPC_URL", "https://sepolia.example.com")
 	t.Setenv("TRON_NILE_RPC_URL", "https://nile.example.com")
+	t.Setenv("ETH_MAINNET_RPC_URL", "https://eth-mainnet.example.com")
+	t.Setenv("TRON_MAINNET_RPC_URL", "https://tron-mainnet.example.com")
 	t.Setenv("PROD_DATABASE_DSN", "postgres://user:pass@127.0.0.1:5432/prod?sslmode=disable")
 
 	basePath := filepath.Join("..", "..", "configs", "config.yaml")

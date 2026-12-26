@@ -19,4 +19,14 @@ export default defineConfig({
       '/metrics': 'http://127.0.0.1:18080',
     },
   },
+  // 生产预览（start-prod.sh --preview）将请求代理到生产后端 :28080。
+  // Proxy preview requests to the production backend on :28080 during start-prod.sh --preview.
+  preview: {
+    port: 4173,
+    proxy: {
+      '/api': 'http://127.0.0.1:28080',
+      '/healthz': 'http://127.0.0.1:28080',
+      '/metrics': 'http://127.0.0.1:28080',
+    },
+  },
 })
