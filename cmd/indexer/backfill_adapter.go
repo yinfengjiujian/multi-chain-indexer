@@ -8,7 +8,6 @@ import (
 
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/alchemy"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/blocktime"
-	evmclient "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/client"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/decoder"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/mapper"
 	evmscanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/scanner"
@@ -17,12 +16,19 @@ import (
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/scope"
 )
 
-// evmRPCHistoryAdapter 将 EVMClient 与 EVMScanner 适配为 backfill.RPCHistoryScanner 接口。
-// evmRPCHistoryAdapter adapts EVMClient and EVMScanner to backfill.RPCHistoryScanner.
+// historyRPCClient 抽象历史回填适配器所需的最小 EVM RPC 能力（兼容单节点 EVMClient 与主备 FailoverClient）。
+// historyRPCClient abstracts the minimal EVM RPC methods needed by backfill (satisfied by EVMClient and FailoverClient).
+type historyRPCClient interface {
+	LatestHeight(ctx context.Context) (uint64, error)
+	BatchHeaders(ctx context.Context, fromHeight, toHeight uint64) ([]model.RawBlock, error)
+}
+
+// evmRPCHistoryAdapter 将 EVM RPC 客户端与 EVMScanner 适配为 backfill.RPCHistoryScanner 接口。
+// evmRPCHistoryAdapter adapts an EVM RPC client and EVMScanner to backfill.RPCHistoryScanner.
 type evmRPCHistoryAdapter struct {
 	// 底层 EVM RPC 客户端（查最新块高与时间戳二分）。
 	// Underlying EVM RPC client.
-	client *evmclient.EVMClient
+	client historyRPCClient
 	// EVM 扫描器（带批量拉头、二分拆批与按需原生扫块）。
 	// EVM block/event scanner.
 	scanner *evmscanner.EVMScanner
@@ -39,7 +45,7 @@ type evmRPCHistoryAdapter struct {
 
 // newEVMRPCHistoryAdapter 创建标准 RPC 历史补扫适配器。
 // newEVMRPCHistoryAdapter creates a new standard RPC history adapter.
-func newEVMRPCHistoryAdapter(client *evmclient.EVMClient, scanner *evmscanner.EVMScanner) *evmRPCHistoryAdapter {
+func newEVMRPCHistoryAdapter(client historyRPCClient, scanner *evmscanner.EVMScanner) *evmRPCHistoryAdapter {
 	return &evmRPCHistoryAdapter{
 		client:  client,
 		scanner: scanner,

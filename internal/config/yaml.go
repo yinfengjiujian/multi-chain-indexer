@@ -93,9 +93,15 @@ type ChainConfig struct {
 	// 是否启用本条链采集。
 	// Whether this chain is enabled.
 	Enabled bool `yaml:"enabled"`
-	// RPC 节点地址（通过 ${ENV_VAR} 注入，禁止硬编码密钥）。
-	// RPC endpoint URL injected via env var.
+	// 主 RPC 节点地址（兼容单节点配置，通过 ${ENV_VAR} 注入，禁止硬编码密钥）。
+	// Primary RPC endpoint URL injected via env var (kept for backward compatibility).
 	RPCURL string `yaml:"rpc_url"`
+	// 可选备用/归档 RPC 节点列表（按优先级排序；遇限流、超时、-32701 或 4444 时自动故障切换）。
+	// Optional ordered backup/archive RPC URLs for automatic failover on rate limits, timeouts, -32701, or 4444.
+	RPCURLs []string `yaml:"rpc_urls"`
+	// 全部节点均裁剪历史（4444）时的缺口处理策略（halt 默认停机告警 / skip_and_record 登记 sync_gap 并跳过）。
+	// Gap handling policy when all endpoints report pruned history (halt or skip_and_record).
+	GapPolicy string `yaml:"gap_policy"`
 	// 启动强校验的期望链 ID（如 EVM Sepolia=11155111）。
 	// Expected native chain ID checked on startup.
 	ExpectedChainID string `yaml:"expected_chain_id"`
@@ -239,6 +245,16 @@ func (c *AppConfig) expandPlaceholders() {
 	c.Logging.Format = strings.ToLower(strings.TrimSpace(expandEnvBraces(c.Logging.Format)))
 	for i := range c.Chains {
 		c.Chains[i].RPCURL = strings.TrimSpace(expandEnvBraces(c.Chains[i].RPCURL))
+		if len(c.Chains[i].RPCURLs) > 0 {
+			expanded := make([]string, 0, len(c.Chains[i].RPCURLs))
+			for _, raw := range c.Chains[i].RPCURLs {
+				if u := strings.TrimSpace(expandEnvBraces(raw)); u != "" {
+					expanded = append(expanded, u)
+				}
+			}
+			c.Chains[i].RPCURLs = expanded
+		}
+		c.Chains[i].GapPolicy = strings.ToLower(strings.TrimSpace(expandEnvBraces(c.Chains[i].GapPolicy)))
 		c.Chains[i].ExpectedChainID = strings.TrimSpace(expandEnvBraces(c.Chains[i].ExpectedChainID))
 	}
 }
@@ -372,11 +388,40 @@ func (c *AppConfig) validateChains() error {
 	return nil
 }
 
+// EffectiveRPCURLs 合并去重主节点 rpc_url 与备用节点 rpc_urls，保持配置优先级顺序。
+// EffectiveRPCURLs merges and deduplicates rpc_url and rpc_urls while preserving priority order.
+func (ch ChainConfig) EffectiveRPCURLs() []string {
+	seen := make(map[string]struct{}, 1+len(ch.RPCURLs))
+	out := make([]string, 0, 1+len(ch.RPCURLs))
+	add := func(raw string) {
+		u := strings.TrimSpace(raw)
+		if u == "" {
+			return
+		}
+		if _, dup := seen[u]; dup {
+			return
+		}
+		seen[u] = struct{}{}
+		out = append(out, u)
+	}
+	add(ch.RPCURL)
+	for _, raw := range ch.RPCURLs {
+		add(raw)
+	}
+	return out
+}
+
 // validateEnabledChain 校验已启用链网络的 RPC 地址、防混库标识与轮询/批量参数。
 // validateEnabledChain validates RPC endpoint, chain identity expectation, and batch/polling fields for an enabled chain.
 func validateEnabledChain(key string, ch ChainConfig) error {
-	if ch.RPCURL == "" {
-		return fmt.Errorf("%w: enabled chain %q must have non-empty rpc_url", coreerrors.ErrFatalConfig, key)
+	if len(ch.EffectiveRPCURLs()) == 0 {
+		return fmt.Errorf("%w: enabled chain %q must have non-empty rpc_url or rpc_urls", coreerrors.ErrFatalConfig, key)
+	}
+	switch ch.GapPolicy {
+	case "", model.GapPolicyHalt, model.GapPolicySkipAndRecord:
+	default:
+		return fmt.Errorf("%w: enabled chain %q has invalid gap_policy %q (must be %q or %q)",
+			coreerrors.ErrFatalConfig, key, ch.GapPolicy, model.GapPolicyHalt, model.GapPolicySkipAndRecord)
 	}
 	if ch.Adapter == model.ChainTypeEVM && ch.ExpectedChainID == "" {
 		return fmt.Errorf("%w: enabled evm chain %q must set expected_chain_id", coreerrors.ErrFatalConfig, key)

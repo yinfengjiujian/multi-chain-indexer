@@ -54,6 +54,10 @@ func NewIngestPostgresStore(ctx context.Context, dsn string) (*IngestPostgresSto
 		pool.Close()
 		return nil, fmt.Errorf("apply v2 backfill migration: %w", err)
 	}
+	if _, err := pool.Exec(ctx, migrations.SyncGapV2SQL); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("apply v2 sync_gap migration: %w", err)
+	}
 	return &IngestPostgresStore{pool: pool}, nil
 }
 

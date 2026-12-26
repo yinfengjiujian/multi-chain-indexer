@@ -102,6 +102,66 @@ chains:
 	}
 }
 
+// TestLoadYAMLMultiRPCAndGapPolicy 验证 rpc_urls 占位符展开、去重、空值过滤及 gap_policy 强校验。
+// TestLoadYAMLMultiRPCAndGapPolicy verifies rpc_urls expansion, deduplication, empty stripping, and gap_policy validation.
+func TestLoadYAMLMultiRPCAndGapPolicy(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PRIMARY_RPC", "https://primary.example.com")
+	t.Setenv("BACKUP_RPC", "https://archive.example.com")
+	t.Setenv("UNSET_RPC", "")
+
+	envFile := writeTempYAML(t, dir, "failover.yaml", `
+environment: test
+chains:
+  - key: ethereum-sepolia
+    adapter: evm
+    enabled: true
+    rpc_url: ${PRIMARY_RPC}
+    rpc_urls:
+      - ${PRIMARY_RPC}
+      - ${UNSET_RPC}
+      - ${BACKUP_RPC}
+    gap_policy: skip_and_record
+    expected_chain_id: "11155111"
+    batch_size: 10
+    header_batch_size: 10
+    poll_interval: 12s
+    rpc_timeout: 10s
+    tasks: []
+`)
+	cfg, err := LoadYAML("", envFile)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	urls := cfg.Chains[0].EffectiveRPCURLs()
+	if len(urls) != 2 || urls[0] != "https://primary.example.com" || urls[1] != "https://archive.example.com" {
+		t.Fatalf("unexpected effective rpc urls: %v", urls)
+	}
+	if cfg.Chains[0].GapPolicy != model.GapPolicySkipAndRecord {
+		t.Fatalf("unexpected gap_policy: %q", cfg.Chains[0].GapPolicy)
+	}
+
+	badFile := writeTempYAML(t, dir, "bad_gap.yaml", `
+environment: test
+chains:
+  - key: ethereum-sepolia
+    adapter: evm
+    enabled: true
+    rpc_urls:
+      - ${BACKUP_RPC}
+    gap_policy: unknown_policy
+    expected_chain_id: "11155111"
+    batch_size: 10
+    header_batch_size: 10
+    poll_interval: 12s
+    rpc_timeout: 10s
+    tasks: []
+`)
+	if _, err := LoadYAML("", badFile); !errors.Is(err, coreerrors.ErrFatalConfig) {
+		t.Fatalf("expected ErrFatalConfig for invalid gap_policy, got: %v", err)
+	}
+}
+
 // TestLoadYAMLValidationFailures 使用表驱动用例验证各类 Fail-Fast 配置错误与 ErrFatalConfig 分类。
 // TestLoadYAMLValidationFailures uses table-driven cases to verify fail-fast config errors wrap ErrFatalConfig.
 func TestLoadYAMLValidationFailures(t *testing.T) {

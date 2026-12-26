@@ -19,3 +19,9 @@ var PlatformV2SQL string
 //
 //go:embed 003_backfill_jobs.sql
 var BackfillV2SQL string
+
+// SyncGapV2SQL 保存同步缺口登记表幂等建表 SQL。
+// SyncGapV2SQL holds the idempotent sync gap registry table SQL.
+//
+//go:embed 004_sync_gaps.sql
+var SyncGapV2SQL string

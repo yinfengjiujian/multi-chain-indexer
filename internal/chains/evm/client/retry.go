@@ -39,8 +39,14 @@ func ClassifyRPCError(err error) error {
 	if errors.Is(err, context.Canceled) {
 		return err
 	}
-	if errors.Is(err, coreerrors.ErrRangeTooLarge) || errors.Is(err, coreerrors.ErrRetryable) {
+	if errors.Is(err, coreerrors.ErrHistoryPruned) || errors.Is(err, coreerrors.ErrRangeTooLarge) || errors.Is(err, coreerrors.ErrRetryable) {
 		return err
+	}
+
+	// 优先识别 EIP-4444 等节点裁剪历史错误，避免在同节点无意义退避重试或二分拆批。
+	// Detect EIP-4444 and pruned-history failures first so callers fail over or halt immediately without futile retries.
+	if isHistoryPrunedError(err) {
+		return fmt.Errorf("%w: %v", coreerrors.ErrHistoryPruned, err)
 	}
 
 	msg := strings.ToLower(err.Error())
@@ -83,6 +89,50 @@ func ClassifyRPCError(err error) error {
 		}
 	}
 	return err
+}
+
+// rpcCodedError 匹配 go-ethereum rpc.Error 等携带 JSON-RPC 错误码的错误类型。
+// rpcCodedError matches JSON-RPC error implementations exposing an integer ErrorCode method.
+type rpcCodedError interface {
+	ErrorCode() int
+}
+
+// isHistoryPrunedError 判断错误是否属于节点已裁剪历史区块/日志/状态（如 EIP-4444 错误码 4444）。
+// isHistoryPrunedError reports whether err indicates historical block/log/state data was pruned by the RPC node.
+func isHistoryPrunedError(err error) bool {
+	var coded rpcCodedError
+	if errors.As(err, &coded) && coded.ErrorCode() == 4444 {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	prunedMarkers := []string{
+		"pruned history",
+		"history unavailable",
+		"eip-4444",
+		"missing trie node",
+		"state has been pruned",
+		"historical state",
+	}
+	for _, m := range prunedMarkers {
+		if strings.Contains(msg, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// isNodePolicyRestricted 判断错误是否为节点策略限制（如 publicnode 的 -32701 要求传 address），适合切换到备用节点。
+// isNodePolicyRestricted reports whether err reflects a per-node policy restriction suited for failover to another endpoint.
+func isNodePolicyRestricted(err error) bool {
+	if err == nil {
+		return false
+	}
+	var coded rpcCodedError
+	if errors.As(err, &coded) && coded.ErrorCode() == -32701 {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "please specify an address") || strings.Contains(msg, "-32701")
 }
 
 // DoWithRetry 仅在错误被归类为 ErrRetryable 时按指数退避 + 随机抖动重试，且随时响应 ctx 取消。

@@ -19,6 +19,7 @@ type networkStore interface {
 	ports.IngestStore
 	ports.QueryStore
 	ports.BackfillStore
+	ports.GapStore
 	tokenmeta.TokenMetaStore
 	EnsureNetwork(ctx context.Context, ident model.NetworkIdentity) (uint64, error)
 	SyncTasks(ctx context.Context, chainNetworkID uint64, tasks []model.TaskSpec) error

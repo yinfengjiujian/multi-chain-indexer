@@ -53,6 +53,13 @@ chains:
     # 节点 RPC 地址占位符（从环境变量注入，避免泄露 API Key）
     # RPC endpoint placeholder injected from environment variables.
     rpc_url: ${SEPOLIA_RPC_URL}
+    # 备用/归档 RPC 节点列表（遇 4444 历史裁剪、-32701 策略限制或限流超时时自动故障切换；未配置环境变量时自动忽略）
+    # Backup/archive RPC endpoints for failover on 4444 pruned history, -32701, or rate limits (empty vars are ignored).
+    rpc_urls:
+      - ${ALCHEMY_SEPOLIA_RPC_URL}
+    # 全部节点均裁剪历史（4444）时的策略：halt（默认停机告警）或 skip_and_record（登记 sync_gap 并跳过）
+    # Pruned-history policy when all RPCs return 4444: halt (default) or skip_and_record.
+    gap_policy: halt
     # 期望的链 ID（启动时与节点返回值强校验，不符立即退出防混库）
     # Expected chain ID verified against RPC at startup to prevent cross-network corruption.
     expected_chain_id: "11155111"
@@ -67,13 +74,13 @@ chains:
     max_reorg_depth: 64
     # 单轮最多同步的区块数量
     # Maximum number of blocks processed per sync iteration.
-    batch_size: 50
+    batch_size: 10
     # 单次 JSON-RPC Batch 请求最多拉取的区块头数量
     # Maximum number of block headers fetched per JSON-RPC batch call.
-    header_batch_size: 25
+    header_batch_size: 10
     # 追平安全头后的轮询等待间隔
     # Polling interval after catching up to the safe head.
-    poll_interval: 5s
+    poll_interval: 12s
     # 单次 RPC 请求超时时间
     # Per-request RPC timeout duration.
     rpc_timeout: 15s
@@ -147,7 +154,7 @@ chains:
         start_block: 0
         # 是否启用该任务
         # Whether this task is enabled.
-        enabled: true
+        enabled: false
 
       # 示例任务：仅监听指定合约地址的 ERC-20 转账
       # Example task: watch ERC-20 transfers only for specific contract addresses.

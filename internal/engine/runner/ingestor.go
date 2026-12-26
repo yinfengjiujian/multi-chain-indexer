@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -48,6 +49,15 @@ type IngestorOptions struct {
 	// 结构化日志记录器。
 	// Structured logger instance.
 	Logger *slog.Logger
+	// 可选缺口登记存储（遇 4444 历史裁剪时写入 sync_gap）。
+	// Optional gap store for recording pruned block ranges.
+	GapStore ports.GapStore
+	// 全部节点均裁剪历史时的缺口处理策略（halt 默认停机告警 / skip_and_record 登记并跳过）。
+	// Policy when all endpoints report pruned history (halt or skip_and_record).
+	GapPolicy string
+	// 登记缺口后的指标回调函数（可选）。
+	// Optional callback invoked whenever a sync gap is recorded.
+	OnGapRecorded func(fromHeight, toHeight uint64, err error)
 }
 
 // Ingestor 按「链网络」单实例运行：合并多任务 QueryPlan、每块仅拉一次 RPC，并在内存扇出给所有任务后原子提交。
@@ -257,6 +267,11 @@ func (ing *Ingestor) SyncOnce(ctx context.Context) (uint64, error) {
 	// Issue a single logical FetchEvents call (automatically bisected on ErrRangeTooLarge).
 	rawEvents, err := ing.events.FetchEvents(ctx, mergedPlan)
 	if err != nil {
+		// 单独识别 EIP-4444 / 节点历史裁剪错误：记录 sync_gap 并按 gap_policy 决定停机诊断或推进跳过。
+		// Handle pruned-history errors explicitly: record sync_gap and either halt clearly or advance when configured.
+		if errors.Is(err, coreerrors.ErrHistoryPruned) {
+			return ing.handlePrunedHistory(ctx, fromHeight, toHeight, fetchedBlocks, err)
+		}
 		return 0, fmt.Errorf("fetch events [%d,%d]: %w", fromHeight, toHeight, err)
 	}
 
@@ -310,6 +325,64 @@ func (ing *Ingestor) SyncOnce(ctx context.Context) (uint64, error) {
 		"blocks", len(fetchedBlocks),
 		"rawEvents", len(rawEvents),
 		"tasks", len(commits),
+	)
+	return uint64(len(fetchedBlocks)), nil
+}
+
+// handlePrunedHistory 处理节点裁剪历史错误（如 EIP-4444）：登记 sync_gap，并按 gap_policy 决定停机告警或保存区块头并跳过。
+// handlePrunedHistory records pruned ranges in sync_gap and either halts with diagnostics or skips ahead with header continuity.
+func (ing *Ingestor) handlePrunedHistory(
+	ctx context.Context,
+	fromHeight, toHeight uint64,
+	fetchedBlocks []model.RawBlock,
+	cause error,
+) (uint64, error) {
+	if ing.opts.GapStore != nil {
+		if _, recErr := ing.opts.GapStore.RecordSyncGap(ctx, model.SyncGap{
+			ChainNetworkID: ing.opts.ChainNetworkID,
+			FromHeight:     fromHeight,
+			ToHeight:       toHeight,
+			Reason:         cause.Error(),
+			Status:         model.GapStatusOpen,
+		}); recErr != nil {
+			ing.log.Warn("failed to record sync gap", "networkID", ing.opts.ChainNetworkID, "from", fromHeight, "to", toHeight, "err", recErr)
+		}
+	}
+	if ing.opts.OnGapRecorded != nil {
+		ing.opts.OnGapRecorded(fromHeight, toHeight, cause)
+	}
+
+	if ing.opts.GapPolicy != model.GapPolicySkipAndRecord {
+		ing.log.Error("historical logs pruned by RPC node; pausing sync (switch to an archive RPC, configure rpc_urls failover, or set gap_policy=skip_and_record)",
+			"networkID", ing.opts.ChainNetworkID,
+			"from", fromHeight,
+			"to", toHeight,
+			"err", cause,
+		)
+		return 0, fmt.Errorf("history pruned at [%d,%d]: switch to an archive RPC, add rpc_urls failover, or set gap_policy=%s: %w",
+			fromHeight, toHeight, model.GapPolicySkipAndRecord, cause)
+	}
+
+	// skip_and_record 模式：保留区块头并提交空任务记录，确保 parentHash 连续性不断裂，待日后归档节点或回填任务补齐。
+	// skip_and_record mode: persist headers with empty task commits to keep parentHash continuous pending backfill.
+	lastBlock := fetchedBlocks[len(fetchedBlocks)-1]
+	emptyCommits := make([]model.TaskCommit, 0, len(ing.tasks))
+	for _, task := range ing.tasks {
+		emptyCommits = append(emptyCommits, model.TaskCommit{
+			TaskKey:   task.TaskKey,
+			LastBlock: lastBlock.Height,
+			LastHash:  lastBlock.Hash,
+		})
+	}
+	if err := ing.store.SaveIngestBatch(ctx, ing.opts.ChainNetworkID, fetchedBlocks, emptyCommits); err != nil {
+		return 0, fmt.Errorf("advance cursor past pruned gap [%d,%d]: %w", fromHeight, toHeight, err)
+	}
+	ing.log.Error("skipped pruned block range and recorded sync_gap; backfill once archive RPC is available",
+		"networkID", ing.opts.ChainNetworkID,
+		"from", fromHeight,
+		"to", toHeight,
+		"blocks", len(fetchedBlocks),
+		"err", cause,
 	)
 	return uint64(len(fetchedBlocks)), nil
 }

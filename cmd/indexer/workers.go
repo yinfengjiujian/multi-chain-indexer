@@ -6,7 +6,6 @@ import (
 	"sync"
 	"time"
 
-	evmclient "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/client"
 	evmscanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/scanner"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/tokenmeta"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/config"
@@ -32,7 +31,7 @@ func buildChainBackgroundJobs(
 	target config.ChainConfig,
 	netID uint64,
 	tasks []runner.TaskBinding,
-	adapter *evmclient.EVMClient,
+	adapter historyRPCClient,
 	scanner *evmscanner.EVMScanner,
 ) ([]bgJob, bool, error) {
 	var jobs []bgJob

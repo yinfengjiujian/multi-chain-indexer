@@ -206,20 +206,35 @@ func setupOneChain(
 	met *metrics.Registry,
 	setup *chainSetup,
 ) error {
+	rpcURLs := target.EffectiveRPCURLs()
+	target.RPCURL = rpcURLs[0]
 	logger.Info("initializing chain worker",
 		"network", target.Key,
 		"mode", mode,
 		"rpc", logging.RedactURL(target.RPCURL),
+		"rpcEndpoints", len(rpcURLs),
+		"gapPolicy", target.GapPolicy,
 		"tasks", len(target.Tasks),
 	)
 
-	adapter, err := evmclient.Dial(ctx, target.RPCURL, evmclient.Options{
+	adapter, err := evmclient.DialFailover(ctx, rpcURLs, evmclient.Options{
 		Network:    target.Key,
 		RPCTimeout: target.RPCTimeout,
 		Retry: evmclient.RetryConfig{
 			MaxRetries: target.RPCMaxRetries,
 			BaseDelay:  200 * time.Millisecond,
 			MaxDelay:   5 * time.Second,
+		},
+	}, evmclient.FailoverOptions{
+		Cooldown: 30 * time.Second,
+		OnFailover: func(fromIdx, toIdx int, foErr error) {
+			met.AddCounter("indexer_rpc_failovers_total", 1)
+			logger.Warn("rpc endpoint failover",
+				"network", target.Key,
+				"fromEndpoint", fromIdx,
+				"toEndpoint", toIdx,
+				"err", foErr,
+			)
 		},
 	})
 	if err != nil {
@@ -278,10 +293,17 @@ func setupOneChain(
 		UseFinalizedHead: target.UseFinalizedHead,
 		MaxReorgDepth:    target.MaxReorgDepth,
 	})
+	startBlock := resolveInitialStartBlock(tasks)
 	ing, err := runner.NewIngestor(adapter, sc, sc, pl, pl, pol, st, tasks, runner.IngestorOptions{
 		ChainNetworkID: netID,
 		BatchSize:      target.BatchSize,
+		StartBlock:     startBlock,
 		Logger:         logger,
+		GapStore:       st,
+		GapPolicy:      target.GapPolicy,
+		OnGapRecorded: func(uint64, uint64, error) {
+			met.AddCounter("indexer_sync_gaps_total", 1)
+		},
 	})
 	if err != nil {
 		return err
@@ -310,8 +332,23 @@ func setupOneChain(
 		setup.bgJobs = append(setup.bgJobs, jobs...)
 	}
 
-	logger.Info("chain worker ready", "network", target.Key, "networkID", netID, "chainID", ident.NativeChainID, "enabledTasks", len(tasks))
+	logger.Info("chain worker ready", "network", target.Key, "networkID", netID, "chainID", ident.NativeChainID, "enabledTasks", len(tasks), "initialStartBlock", startBlock)
 	return nil
+}
+
+// resolveInitialStartBlock 计算单链 Ingestor 首次无游标起步高度：取启用任务中最小的非零 StartBlock；全为 0 时返回 0（从安全头开始）。
+// resolveInitialStartBlock returns the minimum non-zero StartBlock across enabled tasks, or 0 to start from safe head when all are 0.
+func resolveInitialStartBlock(tasks []runner.TaskBinding) uint64 {
+	var minStart uint64
+	for _, task := range tasks {
+		if task.StartBlock == 0 {
+			continue
+		}
+		if minStart == 0 || task.StartBlock < minStart {
+			minStart = task.StartBlock
+		}
+	}
+	return minStart
 }
 
 // buildHTTPServer 初始化管理鉴权并构造带指标、日志与多链切换的 HTTP 服务。

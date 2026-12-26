@@ -2,10 +2,13 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
 	"time"
+
+	coreerrors "github.com/yinfengjiujian/multi-chain-indexer/internal/core/errors"
 )
 
 // Worker 描述单条链网络在 Scheduler 中的独立运行单元（彼此隔离，互不阻塞）。
@@ -88,6 +91,7 @@ func (s *Scheduler) runWorker(ctx context.Context, w Worker) {
 
 	for {
 		synced, err := w.SyncOnce(ctx)
+		wait := w.PollInterval
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -95,14 +99,26 @@ func (s *Scheduler) runWorker(ctx context.Context, w Worker) {
 			if w.OnError != nil {
 				w.OnError(err)
 			}
-			s.log.Error("chain sync iteration failed", "network", w.Network, "err", err)
+			if errors.Is(err, coreerrors.ErrHistoryPruned) {
+				// 节点裁剪历史时延长重试间隔并输出清晰排障建议，避免刷爆日志与无意义请求。
+				// Back off and emit actionable diagnostics on pruned history instead of hammering the node.
+				if wait < 30*time.Second {
+					wait = 30 * time.Second
+				}
+				s.log.Error("chain history pruned by RPC node; configure an archive node in rpc_urls or enable gap_policy=skip_and_record",
+					"network", w.Network,
+					"retryIn", wait,
+					"err", err,
+				)
+			} else {
+				s.log.Error("chain sync iteration failed", "network", w.Network, "err", err)
+			}
 		} else if synced > 0 && w.OnSynced != nil {
 			w.OnSynced(synced)
 		}
 
-		// 若本轮追到新块则仅等 10ms 立即追赶下一批；否则等待配置的 PollInterval。
-		// Catch up quickly (10ms) when new blocks arrived; otherwise sleep PollInterval.
-		wait := w.PollInterval
+		// 若本轮追到新块则仅等 10ms 立即追赶下一批；否则等待配置的 wait。
+		// Catch up quickly (10ms) when new blocks arrived; otherwise sleep wait.
 		if synced > 0 && err == nil {
 			wait = 10 * time.Millisecond
 		}

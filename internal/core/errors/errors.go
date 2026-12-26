@@ -11,6 +11,10 @@ var (
 	// ErrRangeTooLarge indicates an RPC rejected an oversized block range or log result set; callers should bisect the range.
 	ErrRangeTooLarge = errors.New("block range or result set too large")
 
+	// ErrHistoryPruned 表示 RPC 节点已裁剪目标区块的历史日志或状态（如 EIP-4444），继续在同节点重试无意义。
+	// ErrHistoryPruned indicates the RPC node no longer retains historical logs or state (e.g., EIP-4444); retrying the same node is futile.
+	ErrHistoryPruned = errors.New("historical block data pruned by rpc node")
+
 	// ErrFatalConfig 表示配置缺失、非法或存在环境隔离风险，启动阶段必须立即失败退出。
 	// ErrFatalConfig indicates missing, invalid, or unsafe configuration that requires fail-fast exit at startup.
 	ErrFatalConfig = errors.New("fatal configuration error")

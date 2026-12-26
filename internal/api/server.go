@@ -86,6 +86,9 @@ type Server struct {
 	// 可选历史回填任务存储（支持 RPC 区间与 Alchemy 双模式）。
 	// Optional historical backfill job store.
 	backfill ports.BackfillStore
+	// 可选同步缺口登记存储（查询与标记 4444 历史裁剪区间）。
+	// Optional sync gap registry store.
+	gaps ports.GapStore
 	// 记录每个网络已注册的历史 API 提供方名称列表（仅含名称，绝不暴露 URL 或密钥）。
 	// Registered history API provider names per network (never exposes secrets).
 	historyProviders map[uint64][]string
@@ -134,6 +137,9 @@ func NewServer(store ports.QueryStore, adapter ports.ChainAdapter, chainNetworkI
 	if bf, ok := store.(ports.BackfillStore); ok {
 		s.backfill = bf
 	}
+	if gs, ok := store.(ports.GapStore); ok {
+		s.gaps = gs
+	}
 	s.WithNetworks(NetworkTarget{Network: defaultName, ChainNetworkID: chainNetworkID, Adapter: adapter})
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
@@ -144,6 +150,7 @@ func NewServer(store ports.QueryStore, adapter ports.ChainAdapter, chainNetworkI
 	s.mux.HandleFunc("GET /api/v1/transfers", s.requireAuth(s.handleTransfers))
 	s.registerAdminRoutes()
 	s.registerBackfillRoutes()
+	s.registerGapRoutes()
 	return s
 }
 

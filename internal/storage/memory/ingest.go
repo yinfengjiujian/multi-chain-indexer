@@ -99,6 +99,9 @@ type IngestMemoryStore struct {
 	// 内存历史回填任务表。
 	// In-memory backfill_job rows.
 	backfillJobs []model.BackfillJob
+	// 内存同步缺口表。
+	// In-memory sync_gap rows.
+	syncGaps []model.SyncGap
 }
 
 // networkMeta 存储已注册网络身份，用于 EnsureNetwork 防混库校验。

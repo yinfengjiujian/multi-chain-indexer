@@ -54,6 +54,7 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 	defer func() {
 		_, _ = cleanupPool.Exec(ctx, `DELETE FROM indexer_cursor WHERE chain_network_id = $1`, int64(netID))
 		_, _ = cleanupPool.Exec(ctx, `DELETE FROM indexer_task WHERE chain_network_id = $1`, int64(netID))
+		_, _ = cleanupPool.Exec(ctx, `DELETE FROM sync_gap WHERE chain_network_id = $1`, int64(netID))
 		_, _ = cleanupPool.Exec(ctx, `DELETE FROM chain_block WHERE chain_network_id = $1`, int64(netID))
 		_, _ = cleanupPool.Exec(ctx, `DELETE FROM chain_token WHERE chain_network_id = $1`, int64(netID))
 		_, _ = cleanupPool.Exec(ctx, `DELETE FROM chain_network WHERE id = $1`, int64(netID))
@@ -380,5 +381,23 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 	var dupCount int
 	if err := cleanupPool.QueryRow(ctx, `SELECT COUNT(*) FROM chain_transfer WHERE chain_network_id = $1 AND task_key = 'it_bf_dup'`, int64(netID)).Scan(&dupCount); err != nil || dupCount != 0 {
 		t.Fatalf("expected 0 duplicate backfill rows under it_bf_dup, got %d err=%v", dupCount, err)
+	}
+
+	// 11. 验证 sync_gap 相邻区间自动合并与状态流转。
+	// 11. Verify sync_gap coalescing for adjacent open gaps and status transitions.
+	g1, err := st.RecordSyncGap(ctx, model.SyncGap{ChainNetworkID: netID, FromHeight: 500, ToHeight: 509, Reason: "4444 pruned"})
+	if err != nil {
+		t.Fatalf("RecordSyncGap g1 failed: %v", err)
+	}
+	g2, err := st.RecordSyncGap(ctx, model.SyncGap{ChainNetworkID: netID, FromHeight: 510, ToHeight: 519, Reason: "4444 pruned"})
+	if err != nil || g2.ID != g1.ID || g2.FromHeight != 500 || g2.ToHeight != 519 {
+		t.Fatalf("expected coalesced gap [500,519] id=%d, got %+v err=%v", g1.ID, g2, err)
+	}
+	if err := st.UpdateSyncGapStatus(ctx, netID, g1.ID, model.GapStatusResolved, &bfJob.ID); err != nil {
+		t.Fatalf("UpdateSyncGapStatus failed: %v", err)
+	}
+	resolvedGaps, err := st.ListSyncGaps(ctx, netID, "resolved", 10)
+	if err != nil || len(resolvedGaps) != 1 || resolvedGaps[0].BackfillJobID == nil || *resolvedGaps[0].BackfillJobID != bfJob.ID {
+		t.Fatalf("unexpected resolved gaps: %+v err=%v", resolvedGaps, err)
 	}
 }
