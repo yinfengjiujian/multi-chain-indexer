@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	coreerrors "github.com/yinfengjiujian/multi-chain-indexer/internal/core/errors"
@@ -38,12 +40,15 @@ type Options struct {
 	// 可重试错误（429 / 5xx / 网络抖动）最大重试次数（默认 3）。
 	// Max retries for transient HTTP errors (default 3).
 	MaxRetries int
-	// 初始退避延迟（默认 250ms）。
-	// Initial retry backoff delay (default 250ms).
+	// 初始退避延迟（默认 500ms）。
+	// Initial retry backoff delay (default 500ms).
 	BaseDelay time.Duration
-	// 最大退避延迟（默认 5s）。
-	// Maximum retry backoff delay (default 5s).
+	// 最大退避延迟（默认 10s）。
+	// Maximum retry backoff delay (default 10s).
 	MaxDelay time.Duration
+	// 两次请求之间的最小间隔限速（默认 250ms；传负数表示关闭限速）。
+	// Minimum delay between outbound requests (default 250ms; negative disables pacing).
+	MinInterval time.Duration
 	// 可选自定义 HTTP 客户端（单测注入）。
 	// Optional custom HTTP client for testing.
 	HTTPClient *http.Client
@@ -157,6 +162,12 @@ type Client struct {
 	// 底层 HTTP 客户端。
 	// Underlying HTTP client.
 	httpClient *http.Client
+	// 互斥锁保护最小请求间隔时间戳。
+	// Mutex guarding rate-limit pacing state.
+	mu sync.Mutex
+	// 上一次发起 HTTP 请求的时间戳。
+	// Timestamp of the previous outbound HTTP request.
+	lastReq time.Time
 }
 
 // NewClient 创建一个波场 TRON HTTP 客户端。
@@ -173,10 +184,13 @@ func NewClient(baseURL string, opts Options) (*Client, error) {
 		opts.MaxRetries = 0
 	}
 	if opts.BaseDelay <= 0 {
-		opts.BaseDelay = 250 * time.Millisecond
+		opts.BaseDelay = 500 * time.Millisecond
 	}
 	if opts.MaxDelay <= 0 {
-		opts.MaxDelay = 5 * time.Second
+		opts.MaxDelay = 10 * time.Second
+	}
+	if opts.MinInterval == 0 {
+		opts.MinInterval = 250 * time.Millisecond
 	}
 	hc := opts.HTTPClient
 	if hc == nil {
@@ -330,6 +344,9 @@ func (c *Client) postJSON(ctx context.Context, path string, reqBody any, dst any
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if err := c.waitRateLimit(ctx); err != nil {
+			return err
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 		if err != nil {
 			return err
@@ -366,7 +383,8 @@ func (c *Client) postJSON(ctx context.Context, path string, reqBody any, dst any
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("%w: tron %s returned HTTP %d", coreerrors.ErrRetryable, path, resp.StatusCode)
 			if attempt < c.opts.MaxRetries {
-				if sleepErr := sleepBackoff(ctx, c.backoffFor(attempt)); sleepErr != nil {
+				delay := c.retryDelay(resp.Header.Get("Retry-After"), attempt)
+				if sleepErr := sleepBackoff(ctx, delay); sleepErr != nil {
 					return sleepErr
 				}
 				continue
@@ -385,6 +403,40 @@ func (c *Client) postJSON(ctx context.Context, path string, reqBody any, dst any
 		return lastErr
 	}
 	return errors.New("tron request failed")
+}
+
+// waitRateLimit 串行控制两次请求之间的最小间隔，降低主网追块触发 429 的概率。
+// waitRateLimit paces outbound requests to respect MinInterval.
+func (c *Client) waitRateLimit(ctx context.Context) error {
+	if c.opts.MinInterval <= 0 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.lastReq.IsZero() {
+		if wait := c.opts.MinInterval - time.Since(c.lastReq); wait > 0 {
+			if err := sleepBackoff(ctx, wait); err != nil {
+				return err
+			}
+		}
+	}
+	c.lastReq = time.Now()
+	return nil
+}
+
+// retryDelay 优先解析 HTTP Retry-After（整数秒），否则回退为指数退避并受 MaxDelay 封顶。
+// retryDelay prefers an integer-seconds Retry-After header, otherwise uses capped exponential backoff.
+func (c *Client) retryDelay(retryAfter string, attempt int) time.Duration {
+	if raw := strings.TrimSpace(retryAfter); raw != "" {
+		if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+			d := time.Duration(secs) * time.Second
+			if d > c.opts.MaxDelay {
+				return c.opts.MaxDelay
+			}
+			return d
+		}
+	}
+	return c.backoffFor(attempt)
 }
 
 // backoffFor 按尝试序号计算带上限的指数退避时长。
