@@ -147,3 +147,36 @@ export interface FailedEvent {
   createdAt: string
   updatedAt: string
 }
+
+// BackfillConfig 对应 GET /api/v1/backfill-config（绝不含明文 Key 或 URL）。
+// BackfillConfig mirrors backfill capability flags without exposing secrets.
+export interface BackfillConfig {
+  network: string
+  chainNetworkId: number
+  alchemyReady: boolean
+  rpcRangeReady: boolean
+  expectedEnvHint: string
+}
+
+// BackfillJob 对应后端 /api/v1/backfill-jobs 的单条独立回填任务。
+// BackfillJob mirrors a historical backfill job row.
+export interface BackfillJob {
+  id: number
+  chainNetworkId: number
+  mode: 'rpc_range' | 'alchemy'
+  taskKey: string
+  addresses: string[]
+  categories: string[]
+  fromHeight: number
+  toHeight: number
+  fromTime?: string
+  toTime?: string
+  currentHeight: number
+  pageKey?: string
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled'
+  scannedCount: number
+  insertedCount: number
+  lastError: string
+  createdAt: string
+  updatedAt: string
+}

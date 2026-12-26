@@ -1,6 +1,8 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { ensureAuthInitialized, useAuth } from '@/composables/useAuth'
 import AdminLayout from '@/layouts/AdminLayout.vue'
+import BackfillAlchemyView from '@/views/BackfillAlchemyView.vue'
+import BackfillRPCView from '@/views/BackfillRPCView.vue'
 import FailedEventsView from '@/views/FailedEventsView.vue'
 import LoginView from '@/views/LoginView.vue'
 import OverviewView from '@/views/OverviewView.vue'
@@ -50,6 +52,18 @@ const router = createRouter({
           name: 'watched-addresses',
           component: WatchedAddressesView,
           meta: { title: '监听地址' },
+        },
+        {
+          path: 'backfill/rpc',
+          name: 'backfill-rpc',
+          component: BackfillRPCView,
+          meta: { title: '补历史 · RPC 区间' },
+        },
+        {
+          path: 'backfill/alchemy',
+          name: 'backfill-alchemy',
+          component: BackfillAlchemyView,
+          meta: { title: '补历史 · Alchemy 全历史' },
         },
         {
           path: 'webhooks',

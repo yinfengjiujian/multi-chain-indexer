@@ -37,6 +37,9 @@ type chainSetup struct {
 	// 所有注册到 HTTP API 的链网络目标（支持 ?network= 切换查询）。
 	// Chain network targets exposed through the HTTP API (?network=).
 	netTargets []api.NetworkTarget
+	// 各链网络是否已配置 Alchemy 历史 API 环境变量（仅布尔值）。
+	// Per-network flags indicating whether Alchemy env vars are configured.
+	alchemyReady map[uint64]bool
 	// 默认主链的 RPC 适配器（不传 ?network= 时使用）。
 	// Default chain RPC adapter when ?network= is omitted.
 	primaryAdapter ports.ChainAdapter
@@ -180,7 +183,7 @@ func setupChains(
 	regs *app.Registries,
 	met *metrics.Registry,
 ) (*chainSetup, error) {
-	setup := &chainSetup{}
+	setup := &chainSetup{alchemyReady: make(map[uint64]bool)}
 	for _, target := range targets {
 		if err := setupOneChain(ctx, logger, mode, target, st, pgStore, regs, met, setup); err != nil {
 			setup.closeAll()
@@ -296,8 +299,12 @@ func setupOneChain(
 		},
 	})
 
+	if _, alcReady := buildAlchemyClientIfConfigured(target.Key, target.RPCTimeout); alcReady {
+		setup.alchemyReady[netID] = true
+	}
+
 	if mode == app.ModeAll || mode == app.ModeIndexer {
-		jobs, err := buildChainBackgroundJobs(logger, met, st, pgStore, target, netID, tasks)
+		jobs, _, err := buildChainBackgroundJobs(logger, met, st, pgStore, target, netID, tasks, adapter, sc)
 		if err != nil {
 			return err
 		}
@@ -345,6 +352,7 @@ func buildHTTPServer(
 
 	return api.NewServer(st, setup.primaryAdapter, setup.primaryNetID).
 		WithNetworks(setup.netTargets...).
+		WithAlchemyReady(setup.alchemyReady).
 		WithAuth(authMgr).
 		WithLogger(logger).
 		WithMetrics(met.Handler()).

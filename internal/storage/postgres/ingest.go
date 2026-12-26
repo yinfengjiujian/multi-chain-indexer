@@ -50,6 +50,10 @@ func NewIngestPostgresStore(ctx context.Context, dsn string) (*IngestPostgresSto
 		pool.Close()
 		return nil, fmt.Errorf("apply v2 platform migration: %w", err)
 	}
+	if _, err := pool.Exec(ctx, migrations.BackfillV2SQL); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("apply v2 backfill migration: %w", err)
+	}
 	return &IngestPostgresStore{pool: pool}, nil
 }
 
@@ -210,6 +214,18 @@ func (p *IngestPostgresStore) GetRawBlock(ctx context.Context, chainNetworkID ui
 // SaveIngestBatch 在单个 PostgreSQL 事务内幂等写入区块、最小交易/代币记录、转账记录与任务游标。
 // SaveIngestBatch atomically and idempotently persists blocks, tx/token rows, decoded transfers, and task cursors.
 func (p *IngestPostgresStore) SaveIngestBatch(ctx context.Context, chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit) error {
+	return p.saveBatch(ctx, chainNetworkID, blocks, commits, true)
+}
+
+// SaveBackfillBatch 在单事务内幂等写入历史回填记录，但绝不推进主游标 indexer_cursor。
+// SaveBackfillBatch atomically persists backfill rows without modifying indexer_cursor.
+func (p *IngestPostgresStore) SaveBackfillBatch(ctx context.Context, chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit) error {
+	return p.saveBatch(ctx, chainNetworkID, blocks, commits, false)
+}
+
+// saveBatch 共用原子幂等落库逻辑，由 updateCursor 控制是否更新 indexer_cursor。
+// saveBatch shares atomic idempotent persistence logic, updating indexer_cursor only when updateCursor is true.
+func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit, updateCursor bool) error {
 	// 开启数据库事务（类似 Java @Transactional）。
 	// Begin a database transaction (analogous to Spring @Transactional).
 	tx, err := p.pool.Begin(ctx)
@@ -306,18 +322,20 @@ func (p *IngestPostgresStore) SaveIngestBatch(ctx context.Context, chainNetworkI
 			}
 		}
 
-		// 3) 仅在同一事务末尾推进该任务游标；若前面任何一步失败则整体回滚，游标绝不提前前进。
-		// 3) Advance the task cursor at the end of the same transaction so failures never skip blocks.
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO indexer_cursor (chain_network_id, task_key, last_scanned_height, last_block_hash, updated_at)
-			 VALUES ($1, $2, $3, $4, NOW())
-			 ON CONFLICT (chain_network_id, task_key) DO UPDATE
-			 SET last_scanned_height = EXCLUDED.last_scanned_height,
-			     last_block_hash = EXCLUDED.last_block_hash,
-			     updated_at = NOW()`,
-			int64(chainNetworkID), c.TaskKey, int64(c.LastBlock), c.LastHash,
-		); err != nil {
-			return fmt.Errorf("update indexer_cursor %q: %w", c.TaskKey, err)
+		// 3) 仅实时采集模式（updateCursor=true）推进任务主游标；历史回填绝不触碰 indexer_cursor。
+		// 3) Advance indexer_cursor only for live ingest; historical backfills leave the live cursor untouched.
+		if updateCursor {
+			if _, err := tx.Exec(ctx,
+				`INSERT INTO indexer_cursor (chain_network_id, task_key, last_scanned_height, last_block_hash, updated_at)
+				 VALUES ($1, $2, $3, $4, NOW())
+				 ON CONFLICT (chain_network_id, task_key) DO UPDATE
+				 SET last_scanned_height = EXCLUDED.last_scanned_height,
+				     last_block_hash = EXCLUDED.last_block_hash,
+				     updated_at = NOW()`,
+				int64(chainNetworkID), c.TaskKey, int64(c.LastBlock), c.LastHash,
+			); err != nil {
+				return fmt.Errorf("update indexer_cursor %q: %w", c.TaskKey, err)
+			}
 		}
 	}
 

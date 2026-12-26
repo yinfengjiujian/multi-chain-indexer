@@ -83,6 +83,12 @@ type Server struct {
 	// 可选管理后台 CRUD 存储（监听地址、Webhook、死信队列）。
 	// Optional admin CRUD persistence contract.
 	admin ports.AdminStore
+	// 可选历史回填任务存储（支持 RPC 区间与 Alchemy 双模式）。
+	// Optional historical backfill job store.
+	backfill ports.BackfillStore
+	// 记录每个网络是否已配置 Alchemy API Key（仅存布尔状态，绝不暴露 URL）。
+	// Flags whether an Alchemy URL is configured per network (booleans only).
+	alchemyReady map[uint64]bool
 	// 默认链的 RPC 适配器（查询链头计算延迟）。
 	// Default chain RPC adapter.
 	adapter ports.ChainAdapter
@@ -125,6 +131,9 @@ func NewServer(store ports.QueryStore, adapter ports.ChainAdapter, chainNetworkI
 	if admin, ok := store.(ports.AdminStore); ok {
 		s.admin = admin
 	}
+	if bf, ok := store.(ports.BackfillStore); ok {
+		s.backfill = bf
+	}
 	s.WithNetworks(NetworkTarget{Network: defaultName, ChainNetworkID: chainNetworkID, Adapter: adapter})
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
@@ -134,6 +143,7 @@ func NewServer(store ports.QueryStore, adapter ports.ChainAdapter, chainNetworkI
 	s.mux.HandleFunc("GET /api/v1/tasks", s.requireAuth(s.handleTasks))
 	s.mux.HandleFunc("GET /api/v1/transfers", s.requireAuth(s.handleTransfers))
 	s.registerAdminRoutes()
+	s.registerBackfillRoutes()
 	return s
 }
 

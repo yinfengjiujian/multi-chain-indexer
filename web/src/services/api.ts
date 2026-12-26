@@ -1,4 +1,6 @@
 import type {
+  BackfillConfig,
+  BackfillJob,
   FailedEvent,
   IndexStatus,
   LoginResponse,
@@ -226,4 +228,53 @@ export async function updateFailedEventStatus(
     body: JSON.stringify({ status }),
   })
   if (!res.ok) throw new Error(await parseJSONError(res, '更新死信状态失败'))
+}
+
+// fetchBackfillConfig 查询当前网络的双模式回填就绪状态（不含任何 Key）。
+// fetchBackfillConfig calls GET /api/v1/backfill-config.
+export async function fetchBackfillConfig(): Promise<BackfillConfig> {
+  const res = await authFetch('/api/v1/backfill-config')
+  if (!res.ok) throw new Error(await parseJSONError(res, '读取回填配置失败'))
+  return res.json()
+}
+
+// fetchBackfillJobs 按模式与状态查询历史回填任务列表。
+// fetchBackfillJobs calls GET /api/v1/backfill-jobs.
+export async function fetchBackfillJobs(
+  mode: 'rpc_range' | 'alchemy',
+  status = '',
+): Promise<{ items: BackfillJob[]; count: number }> {
+  const params = new URLSearchParams({ mode, limit: '50' })
+  if (status) params.set('status', status)
+  const res = await authFetch(`/api/v1/backfill-jobs?${params.toString()}`)
+  if (!res.ok) throw new Error(await parseJSONError(res, '加载回填任务失败'))
+  return res.json()
+}
+
+// createBackfillJob 创建一条新的历史回填任务。
+// createBackfillJob calls POST /api/v1/backfill-jobs.
+export async function createBackfillJob(payload: {
+  mode: 'rpc_range' | 'alchemy'
+  taskKey?: string
+  addresses: string[]
+  categories: string[]
+  fromHeight?: number
+  toHeight?: number
+  fromTime?: string
+  toTime?: string
+}): Promise<BackfillJob> {
+  const res = await authFetch('/api/v1/backfill-jobs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) throw new Error(await parseJSONError(res, '创建回填任务失败'))
+  return res.json()
+}
+
+// cancelBackfillJob 取消指定的待执行或运行中回填任务。
+// cancelBackfillJob calls POST /api/v1/backfill-jobs/:id/cancel.
+export async function cancelBackfillJob(id: number): Promise<void> {
+  const res = await authFetch(`/api/v1/backfill-jobs/${id}/cancel`, { method: 'POST' })
+  if (!res.ok) throw new Error(await parseJSONError(res, '取消回填任务失败'))
 }

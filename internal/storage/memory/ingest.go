@@ -96,6 +96,9 @@ type IngestMemoryStore struct {
 	// 内存死信队列表。
 	// In-memory failed_events rows.
 	failedEvts []model.FailedEvent
+	// 内存历史回填任务表。
+	// In-memory backfill_job rows.
+	backfillJobs []model.BackfillJob
 }
 
 // networkMeta 存储已注册网络身份，用于 EnsureNetwork 防混库校验。
@@ -185,13 +188,25 @@ func (m *IngestMemoryStore) GetRawBlock(_ context.Context, chainNetworkID uint64
 // SaveIngestBatch 原子幂等写入区块、多任务解码转账记录及各自游标。
 // SaveIngestBatch atomically and idempotently persists blocks, decoded records, and per-task cursors.
 func (m *IngestMemoryStore) SaveIngestBatch(_ context.Context, chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit) error {
+	return m.saveBatch(chainNetworkID, blocks, commits, true)
+}
+
+// SaveBackfillBatch 原子幂等写入回填数据，绝不修改主游标。
+// SaveBackfillBatch persists backfill data idempotently without modifying live cursors.
+func (m *IngestMemoryStore) SaveBackfillBatch(_ context.Context, chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit) error {
+	return m.saveBatch(chainNetworkID, blocks, commits, false)
+}
+
+// saveBatch 共用内存幂等写入逻辑，仅在 updateCursor=true 时推进网络与任务游标。
+// saveBatch shares idempotent in-memory persistence, updating cursors only when updateCursor is true.
+func (m *IngestMemoryStore) saveBatch(chainNetworkID uint64, blocks []model.RawBlock, commits []model.TaskCommit, updateCursor bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	for _, b := range blocks {
 		m.blocks[ingestBlockKey{networkID: chainNetworkID, height: b.Height}] = b
 	}
-	if len(blocks) > 0 {
+	if updateCursor && len(blocks) > 0 {
 		last := blocks[len(blocks)-1]
 		cur := m.netCursors[chainNetworkID]
 		cur.height = last.Height
@@ -232,11 +247,13 @@ func (m *IngestMemoryStore) SaveIngestBatch(_ context.Context, chainNetworkID ui
 				}
 			}
 		}
-		tcKey := fmt.Sprintf("%d:%s", chainNetworkID, c.TaskKey)
-		tc := m.taskCursors[tcKey]
-		tc.height = c.LastBlock
-		tc.hash = c.LastHash
-		m.taskCursors[tcKey] = tc
+		if updateCursor {
+			tcKey := fmt.Sprintf("%d:%s", chainNetworkID, c.TaskKey)
+			tc := m.taskCursors[tcKey]
+			tc.height = c.LastBlock
+			tc.hash = c.LastHash
+			m.taskCursors[tcKey] = tc
+		}
 	}
 	return nil
 }

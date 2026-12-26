@@ -317,4 +317,44 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 	if err := st.UpdateFailedEventStatus(ctx, netID, dlqList[0].ID, "ignored"); err != nil {
 		t.Fatalf("UpdateFailedEventStatus failed: %v", err)
 	}
+
+	// 10. 验证 003_backfill_jobs.sql 与 ports.BackfillStore 全部 CRUD SQL（绝不触碰 indexer_cursor）。
+	// 10. Verify 003_backfill_jobs.sql and BackfillStore CRUD without modifying indexer_cursor.
+	var bfTableExists bool
+	if err := cleanupPool.QueryRow(ctx, `SELECT to_regclass('public.backfill_job') IS NOT NULL`).Scan(&bfTableExists); err != nil || !bfTableExists {
+		t.Fatalf("expected backfill_job table to exist, exists=%v err=%v", bfTableExists, err)
+	}
+	defer func() {
+		_, _ = cleanupPool.Exec(ctx, `DELETE FROM backfill_job WHERE chain_network_id = $1`, int64(netID))
+	}()
+	bfJob, err := st.CreateBackfillJob(ctx, model.BackfillJob{
+		ChainNetworkID: netID, Mode: model.BackfillModeRPCRange, TaskKey: "it_bf",
+		Addresses: []string{"0xAbC"}, Categories: []string{"erc20"}, FromHeight: 100, ToHeight: 100,
+	})
+	if err != nil || bfJob.Addresses[0] != "0xabc" || bfJob.Status != model.BackfillStatusPending {
+		t.Fatalf("CreateBackfillJob failed: %+v err=%v", bfJob, err)
+	}
+	claimed, err := st.ClaimNextBackfillJob(ctx, netID)
+	if err != nil || claimed == nil || claimed.ID != bfJob.ID || claimed.Status != model.BackfillStatusRunning {
+		t.Fatalf("ClaimNextBackfillJob failed: %+v err=%v", claimed, err)
+	}
+	if err := st.SaveBackfillBatch(ctx, netID, blocks[:1], []model.TaskCommit{{
+		TaskKey: "it_bf",
+		Records: []model.DecodedRecord{{Kind: "erc20_transfer", Transfer: &model.DecodedTransfer{
+			ChainNetworkID: netID, BlockHeight: 100, TxHash: "0xbf_tx", EventIndex: "9",
+			TokenAddress: "0xtok1", FromAddress: "0xabc", ToAddress: "0xdef", Amount: big.NewInt(77),
+			TransferType: model.TransferTypeToken, DecoderName: "erc20_transfer", DecoderVersion: "v1",
+		}}},
+	}}); err != nil {
+		t.Fatalf("SaveBackfillBatch failed: %v", err)
+	}
+	if err := st.UpdateBackfillProgress(ctx, bfJob.ID, model.BackfillProgress{
+		Status: model.BackfillStatusCompleted, FromHeight: 100, ToHeight: 100, CurrentHeight: 100, ScannedDelta: 1, InsertedDelta: 1,
+	}); err != nil {
+		t.Fatalf("UpdateBackfillProgress failed: %v", err)
+	}
+	doneBF, err := st.GetBackfillJob(ctx, netID, bfJob.ID)
+	if err != nil || doneBF.Status != model.BackfillStatusCompleted || doneBF.InsertedCount != 1 {
+		t.Fatalf("unexpected completed backfill job: %+v err=%v", doneBF, err)
+	}
 }

@@ -1,0 +1,267 @@
+<script setup lang="ts">
+import { onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import StatusBadge from '@/components/StatusBadge.vue'
+import { useAuth } from '@/composables/useAuth'
+import { useIndexerData } from '@/composables/useIndexerData'
+import { useToast } from '@/composables/useToast'
+import {
+  cancelBackfillJob,
+  createBackfillJob,
+  fetchBackfillConfig,
+  fetchBackfillJobs,
+  fetchWatchedAddresses,
+} from '@/services/api'
+import { UnauthorizedError } from '@/services/http'
+import type { BackfillConfig, BackfillJob, WatchedAddress } from '@/types/indexer'
+
+const router = useRouter()
+const { signOut } = useAuth()
+const { refreshTick } = useIndexerData()
+const { showToast } = useToast()
+
+const cfg = ref<BackfillConfig | null>(null)
+const watchedList = ref<WatchedAddress[]>([])
+const addressesText = ref('')
+const fromHeight = ref('0')
+const toHeight = ref('0')
+const taskKey = ref('backfill_alchemy')
+const catExternal = ref(true)
+const catInternal = ref(true)
+const catERC20 = ref(true)
+const catERC721 = ref(true)
+
+const jobs = ref<BackfillJob[]>([])
+const loading = ref(false)
+const submitting = ref(false)
+const errorMsg = ref('')
+
+async function handleAuthOrError(err: unknown) {
+  if (err instanceof UnauthorizedError) {
+    signOut()
+    await router.push({ name: 'login' })
+    return
+  }
+  errorMsg.value = err instanceof Error ? err.message : String(err)
+}
+
+async function loadData() {
+  loading.value = true
+  errorMsg.value = ''
+  try {
+    const [cfgRes, jobRes, waRes] = await Promise.all([
+      fetchBackfillConfig(),
+      fetchBackfillJobs('alchemy'),
+      fetchWatchedAddresses(),
+    ])
+    cfg.value = cfgRes
+    jobs.value = jobRes.items ?? []
+    watchedList.value = waRes.items ?? []
+  } catch (err) {
+    await handleAuthOrError(err)
+  } finally {
+    loading.value = false
+  }
+}
+
+function importWatchedAddresses() {
+  const active = watchedList.value.filter((w) => w.enabled).map((w) => w.address)
+  if (active.length === 0) {
+    showToast('监听地址列表中暂无启用地址')
+    return
+  }
+  addressesText.value = active.join('\n')
+  showToast(`已导入 ${active.length} 个启用监听地址`)
+}
+
+async function handleSubmit() {
+  const addresses = addressesText.value
+    .split(/[\n,\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (addresses.length === 0) {
+    errorMsg.value = '请至少填写一个目标地址'
+    return
+  }
+  const categories: string[] = []
+  if (catExternal.value) categories.push('external')
+  if (catInternal.value) categories.push('internal')
+  if (catERC20.value) categories.push('erc20')
+  if (catERC721.value) categories.push('erc721')
+  if (categories.length === 0) {
+    errorMsg.value = '请至少选择一种资产类别'
+    return
+  }
+
+  submitting.value = true
+  errorMsg.value = ''
+  try {
+    await createBackfillJob({
+      mode: 'alchemy',
+      taskKey: taskKey.value.trim() || 'backfill_alchemy',
+      addresses,
+      categories,
+      fromHeight: Number(fromHeight.value || 0),
+      toHeight: Number(toHeight.value || 0),
+    })
+    showToast('Alchemy 精准回填任务已创建，后台将自动按 1.5 req/s 限速翻页回填')
+    await loadData()
+  } catch (err) {
+    await handleAuthOrError(err)
+  } finally {
+    submitting.value = false
+  }
+}
+
+async function handleCancel(id: number) {
+  errorMsg.value = ''
+  try {
+    await cancelBackfillJob(id)
+    showToast(`任务 #${id} 已取消`)
+    await loadData()
+  } catch (err) {
+    await handleAuthOrError(err)
+  }
+}
+
+function statusVariant(status: string): 'ok' | 'err' | 'muted' | 'token' | 'nft' {
+  if (status === 'completed') return 'ok'
+  if (status === 'failed') return 'err'
+  if (status === 'running') return 'token'
+  return 'muted'
+}
+
+watch(refreshTick, () => {
+  void loadData()
+})
+
+onMounted(() => {
+  void loadData()
+})
+</script>
+
+<template>
+  <section class="card" style="padding: 14px 18px; margin-bottom: 14px; font-size: 13px; line-height: 1.6">
+    <div class="panel-head" style="margin-bottom: 4px">
+      <strong>方案二说明 · Alchemy 精准全历史回填（<code>alchemy_getAssetTransfers</code>）</strong>
+      <StatusBadge :variant="cfg?.alchemyReady ? 'ok' : 'err'" dot>
+        {{ cfg?.alchemyReady ? 'Alchemy API 已就绪' : '未配置 ALCHEMY_*_RPC_URL' }}
+      </StatusBadge>
+    </div>
+    <div style="color: var(--muted)">
+      适用于拉取老地址<strong>从创世块（0）至今的全部历史交易</strong>（含外层原生 ETH、合约内部转账 Internal Tx、ERC-20 与 ERC-721），后台自动按 <strong>from / to 双向分页 + 限速（~1.5 req/s）</strong> 并补拉真实规范区块头，<strong>绝不触碰主游标 indexer_cursor</strong>。
+      <span v-if="cfg && !cfg.alchemyReady">
+        请先在 <code>.env</code> 配置 <code>{{ cfg.expectedEnvHint }}</code> 后重启 indexer。
+      </span>
+    </div>
+  </section>
+
+  <form class="card" style="padding: 16px 18px; margin-bottom: 14px" @submit.prevent="handleSubmit">
+    <div class="panel-head" style="margin-bottom: 10px">
+      <h3 class="panel-title">创建 Alchemy 全历史回填任务</h3>
+      <button type="button" class="mini-btn" @click="importWatchedAddresses">从「监听地址」一键导入启用地址</button>
+    </div>
+
+    <div class="field" style="margin-bottom: 12px">
+      <label for="alcAddrs">目标地址集合（每行一个，或用逗号 / 空格分隔）</label>
+      <textarea
+        id="alcAddrs"
+        v-model="addressesText"
+        rows="3"
+        class="mono"
+        placeholder="0x1111...&#10;0x2222..."
+        style="width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 12px"
+      />
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; margin-bottom: 12px">
+      <div class="field" style="min-width: 170px">
+        <label for="alcFrom">起始区块（0 = 创世块）</label>
+        <input id="alcFrom" v-model="fromHeight" type="number" min="0" />
+      </div>
+      <div class="field" style="min-width: 170px">
+        <label for="alcTo">结束区块（0 = latest）</label>
+        <input id="alcTo" v-model="toHeight" type="number" min="0" />
+      </div>
+      <div class="field" style="min-width: 170px">
+        <label for="alcTaskKey">写入任务标识 (task_key)</label>
+        <input id="alcTaskKey" v-model="taskKey" placeholder="backfill_alchemy" />
+      </div>
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px">
+      <div class="cell-inline" style="gap: 16px; font-size: 13px">
+        <label class="toggle"><input v-model="catExternal" type="checkbox" /> external（原生 ETH）</label>
+        <label class="toggle"><input v-model="catInternal" type="checkbox" /> internal（内部转账）</label>
+        <label class="toggle"><input v-model="catERC20" type="checkbox" /> erc20</label>
+        <label class="toggle"><input v-model="catERC721" type="checkbox" /> erc721</label>
+      </div>
+      <button type="submit" class="primary" :disabled="submitting || !cfg?.alchemyReady">
+        {{ submitting ? '创建中...' : '启动 Alchemy 全历史回填' }}
+      </button>
+    </div>
+  </form>
+
+  <div v-if="errorMsg" class="error-box">操作失败：{{ errorMsg }}</div>
+
+  <section class="card table-card">
+    <div class="panel-head" style="padding: 14px 16px 0">
+      <h3 class="panel-title">Alchemy 回填任务列表（共 {{ jobs.length }} 条）</h3>
+      <span style="font-size: 12px; color: var(--muted)">保存 pageKey 断点，支持进程重启续拉与幂等去重</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>状态</th>
+            <th>地址数</th>
+            <th>类别</th>
+            <th>区块范围</th>
+            <th>已翻页数</th>
+            <th>已补条数</th>
+            <th>错误信息</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-if="!loading && jobs.length === 0">
+            <td colspan="9" class="empty">暂无 Alchemy 回填任务</td>
+          </tr>
+          <tr v-for="j in jobs" :key="j.id">
+            <td class="mono">{{ j.id }}</td>
+            <td><StatusBadge :variant="statusVariant(j.status)">{{ j.status }}</StatusBadge></td>
+            <td class="mono" :title="(j.addresses || []).join('\n')">{{ (j.addresses || []).length }}</td>
+            <td class="mono">{{ (j.categories || []).join(', ') }}</td>
+            <td class="mono">{{ j.fromHeight }} → {{ j.toHeight || 'latest' }}</td>
+            <td class="mono">{{ j.scannedCount }} 页</td>
+            <td class="mono">{{ j.insertedCount }}</td>
+            <td style="max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap" :title="j.lastError">
+              {{ j.lastError || '-' }}
+            </td>
+            <td>
+              <span class="cell-inline">
+                <button
+                  type="button"
+                  class="mini-btn"
+                  @click="router.push({ path: '/transfers', query: { task_key: j.taskKey } })"
+                >
+                  查看流水
+                </button>
+                <button
+                  v-if="j.status === 'pending' || j.status === 'running'"
+                  type="button"
+                  class="mini-btn"
+                  style="color: #b91c1c"
+                  @click="handleCancel(j.id)"
+                >
+                  取消
+                </button>
+              </span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</template>

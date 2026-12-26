@@ -6,8 +6,11 @@ import (
 	"sync"
 	"time"
 
+	evmclient "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/client"
+	evmscanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/scanner"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/tokenmeta"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/config"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/backfill"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/runner"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/scope"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/observability/metrics"
@@ -29,8 +32,11 @@ func buildChainBackgroundJobs(
 	target config.ChainConfig,
 	netID uint64,
 	tasks []runner.TaskBinding,
-) ([]bgJob, error) {
+	adapter *evmclient.EVMClient,
+	scanner *evmscanner.EVMScanner,
+) ([]bgJob, bool, error) {
 	var jobs []bgJob
+	alcClient, alcReady := buildAlchemyClientIfConfigured(target.Key, target.RPCTimeout)
 
 	// 1) 代币元数据自动补全 Worker（启动时幂等初始化 NATIVE -> ETH / 18）。
 	// 1) Token metadata enrichment worker (also seeds NATIVE -> ETH / 18 on startup).
@@ -48,14 +54,32 @@ func buildChainBackgroundJobs(
 		_ = tmWorker.Run(jobCtx)
 	})
 
+	// 2) 独立历史回填 Worker（支持 rpc_range 高度/时间区间 与 alchemy 精准全历史）。
+	// 2) Standalone dual-mode historical backfill worker.
+	bfWorker := backfill.NewWorker(
+		st,
+		newEVMRPCHistoryAdapter(adapter, scanner),
+		alcClient,
+		st,
+		backfill.WorkerOptions{
+			ChainNetworkID: netID,
+			Interval:       5 * time.Second,
+			ChunkSize:      25,
+			Logger:         logger,
+		},
+	)
+	jobs = append(jobs, func(jobCtx context.Context) {
+		_ = bfWorker.Run(jobCtx)
+	})
+
 	// 仅 PostgreSQL 模式挂载基于表轮询的热加载器与持久化 Webhook 投递队列。
 	// Attach DB-backed watched address reloaders and webhook worker only when PostgreSQL is active.
 	if pgStore == nil {
-		return jobs, nil
+		return jobs, alcReady, nil
 	}
 
-	// 2) 为所有包含 AddressScope（含 CompositeScope 内嵌）的任务挂载增量热加载器。
-	// 2) Attach incremental reloaders to every AddressScope (including nested composite scopes).
+	// 3) 为所有包含 AddressScope（含 CompositeScope 内嵌）的任务挂载增量热加载器。
+	// 3) Attach incremental reloaders to every AddressScope (including nested composite scopes).
 	for _, tb := range tasks {
 		for _, addrScope := range scope.ExtractAddressScopes(tb.Scope) {
 			reloader, err := scope.NewAddressReloader(addrScope, pgAddressLoader{
@@ -63,7 +87,7 @@ func buildChainBackgroundJobs(
 				chainNetworkID: netID,
 			}, 500)
 			if err != nil {
-				return nil, err
+				return nil, alcReady, err
 			}
 			taskKey := tb.TaskKey
 			jobs = append(jobs, func(jobCtx context.Context) {
@@ -72,8 +96,8 @@ func buildChainBackgroundJobs(
 		}
 	}
 
-	// 3) Webhook 持久化队列投递与退避重试 Worker。
-	// 3) Persistent webhook delivery and retry worker.
+	// 4) Webhook 持久化队列投递与退避重试 Worker。
+	// 4) Persistent webhook delivery and retry worker.
 	whWorker := webhook.NewWorker(nil, pgDeliveryStore{store: pgStore}, webhook.WorkerOptions{
 		ChainNetworkID: netID,
 		Interval:       5 * time.Second,
@@ -87,7 +111,7 @@ func buildChainBackgroundJobs(
 		_ = whWorker.Run(jobCtx)
 	})
 
-	return jobs, nil
+	return jobs, alcReady, nil
 }
 
 // startBackgroundJobs 并发启动所有后台任务并返回 wait 回调，用于在退出前等待全部收尾完成。

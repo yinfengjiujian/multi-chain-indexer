@@ -13,3 +13,9 @@ var CoreV2SQL string
 //
 //go:embed 002_platform_tables.sql
 var PlatformV2SQL string
+
+// BackfillV2SQL 保存历史回填任务表幂等建表 SQL。
+// BackfillV2SQL holds the idempotent historical backfill job table SQL.
+//
+//go:embed 003_backfill_jobs.sql
+var BackfillV2SQL string
