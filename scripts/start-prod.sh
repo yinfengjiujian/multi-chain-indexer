@@ -45,10 +45,11 @@ if [[ -n "${APP_ENV:-}" && "${APP_ENV}" != "production" ]]; then
 fi
 export APP_ENV="production"
 
-# Fail-Fast 强校验：生产环境全部关键变量必须显式注入，禁止任何测试默认值兜底。
-# Fail-fast validation requiring all production secrets and DSNs explicitly.
+# Fail-Fast 强校验：生产环境全部公共安全变量必须显式注入，禁止任何测试默认值兜底。
+# 各链的 RPC URL 由 Go 配置校验器按 configs/production.yaml 中实际 enabled: true 的链逐项强校验。
+# Fail-fast validation requiring core production secrets explicitly; per-chain RPC URLs are validated by Go for enabled chains.
 missing=()
-for var in PROD_DATABASE_DSN ETH_MAINNET_RPC_URL ADMIN_USER ADMIN_PASS ADMIN_TOKEN_SECRET; do
+for var in PROD_DATABASE_DSN ADMIN_USER ADMIN_PASS ADMIN_TOKEN_SECRET; do
   if [[ -z "${!var:-}" ]]; then
     missing+=("$var")
   fi
@@ -61,9 +62,16 @@ fi
 
 # 打印脱敏状态摘要（绝不回显密钥值）。
 # Print non-secret readiness summary.
+eth_main_state="未配置"
 alc_main_state="未配置"
+tron_main_state="未配置"
+tron_key_state="未配置"
+[[ -n "${ETH_MAINNET_RPC_URL:-}" ]] && eth_main_state="已配置"
 [[ -n "${ALCHEMY_MAINNET_RPC_URL:-}" ]] && alc_main_state="已配置"
-echo "[INFO] 环境=production | 模式=${MODE} | 后端=:8080 | Alchemy Mainnet=${alc_main_state}"
+[[ -n "${TRON_MAINNET_RPC_URL:-}" ]] && tron_main_state="已配置"
+[[ -n "${TRON_MAINNET_API_KEY:-}" ]] && tron_key_state="已配置"
+echo "[INFO] 环境=production | 模式=${MODE} | 后端=:8080"
+echo "[INFO] ETH Mainnet=${eth_main_state} | Alchemy Mainnet=${alc_main_state} | TRON Mainnet=${tron_main_state} | TRON API Key=${tron_key_state}"
 
 # 生产构建：Go 独立二进制 + 前端静态资源 web/dist。
 # Build production Go binary and static Vue frontend bundle.

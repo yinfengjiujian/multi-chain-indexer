@@ -1,13 +1,23 @@
-# 生产环境配置模板（主网）；敏感参数仅允许使用 ${ENV_VAR} 占位符
-# Production environment configuration template (mainnet); secrets must use ${ENV_VAR} placeholders only.
+# ==============================================================================
+# 生产环境配置模板（主网）/ Production Environment Configuration (Mainnet)
+# ==============================================================================
+# 安全红线 / Safety Rules:
+#   1. 敏感参数仅允许使用 ${ENV_VAR} 占位符，严禁在 YAML 中写入明文密钥或密码
+#      Secrets must use ${ENV_VAR} placeholders only; never commit plaintext secrets.
+#   2. 主网默认全部 enabled: false，请核对 .env.production（独立生产库 + 商业节点）后再手动开启
+#      All mainnets default to enabled: false; enable only after verifying .env.production.
+#   3. start_block 规则（ETH / TRON / Solana 一致）：
+#      - 0：首次无游标时从最新安全块起步；> 0：从指定高度起步（同链多任务取最小非零值）
+#      - 仅在数据库 indexer_cursor 尚无该链游标时生效！已有游标重启永远从 cursor+1 续追
+#      - 严禁生产环境误从创世块全扫！
 
-# 运行环境标识（生产必须为 production，启动强校验 database.dsn 非空）
+# 运行环境标识（必须为 production，启动强校验 database.dsn 非空）
 # Runtime environment identifier (must be production; enforces non-empty database.dsn).
 environment: production
 
 database:
-  # 生产库 PostgreSQL 连接串占位符（严禁硬编码密码）
-  # Production PostgreSQL DSN placeholder (never hardcode credentials).
+  # 独立生产 PostgreSQL 连接串（严禁与测试库混用）
+  # Dedicated production PostgreSQL DSN (never share with test DB).
   dsn: ${PROD_DATABASE_DSN}
   # 生产连接池最大打开连接数
   # Maximum open database connections in production.
@@ -20,8 +30,8 @@ database:
   conn_max_lifetime: 30m
 
 server:
-  # 生产 HTTP API 监听端口
-  # Production HTTP API listen address.
+  # 生产 HTTP API 监听端口（建议通过 Nginx / Caddy 反代并开启 HTTPS）
+  # Production HTTP API listen address (terminate TLS behind Nginx / Caddy).
   addr: ":8080"
   # 读取 HTTP 请求超时时间
   # HTTP request read timeout.
@@ -38,55 +48,165 @@ logging:
   # Structured JSON log format recommended for production log aggregation.
   format: json
 
-# 生产链网络列表（主网默认关闭，完成验收后手动启用）
-# Production chain networks (mainnet disabled by default until verified).
+# 生产链网络列表（每条链独立建议锁、独立游标、一次采集内存扇出）
+# Production chain networks (independent advisory locks, cursors, and single-fetch fan-out).
 chains:
-  # 以太坊主网网络标识
-  # Ethereum mainnet network key.
+  # ----------------------------------------------------------------------------
+  # 1. 以太坊主网 / Ethereum Mainnet
+  # ----------------------------------------------------------------------------
   - key: ethereum-mainnet
     # EVM 适配器家族
     # EVM adapter family.
     adapter: evm
-    # 是否启用本条链
-    # Whether this chain network is enabled.
+    # 默认关闭；确认 .env.production 已配好独立生产库和商业 RPC 后再改 true
+    # Disabled by default; set true only after verifying production DB and commercial RPC.
     enabled: false
-    # 以太坊主网 RPC 占位符
-    # Ethereum mainnet RPC endpoint placeholder.
+    # 主 RPC 节点（从环境变量注入，推荐使用商业节点）
+    # Primary RPC endpoint injected via env var (commercial node recommended).
     rpc_url: ${ETH_MAINNET_RPC_URL}
-    # 主网期望 chain_id（防误连测试网写脏数据）
-    # Expected mainnet chain ID to prevent misconfigured RPC connections.
+    # 备用/归档 RPC 节点列表（遇限流、超时、-32701 或 4444 历史裁剪时自动故障切换）
+    # Backup/archive RPC endpoints for failover on rate limits, timeouts, -32701, or 4444.
+    rpc_urls:
+      - ${ALCHEMY_MAINNET_RPC_URL}
+    # 全部节点均裁剪历史时的策略：halt（默认停机告警，生产推荐，避免悄悄漏数据）
+    # Pruned-history policy when all endpoints return 4444 (halt recommended in production).
+    gap_policy: halt
+    # 主网期望 chain_id=1（启动强校验，防误连测试网写脏数据）
+    # Expected mainnet chain ID (1) verified at startup.
     expected_chain_id: "1"
-    # 安全头确认数缓冲（主网提高到 12）
-    # Confirmation lag behind head (raised to 12 on mainnet).
+    # 安全头确认数缓冲（当 use_finalized_head=false 时生效）
+    # Confirmation lag fallback when use_finalized_head=false.
     confirmations: 12
-    # 主网优先追以太坊原生 finalized 标签，避免深分叉
-    # Prefer native Ethereum finalized tag on mainnet to avoid deep reorgs.
+    # 生产推荐优先追以太坊原生 finalized 标签，避免深分叉
+    # Prefer native finalized tag on mainnet to avoid deep reorgs.
     use_finalized_head: true
-    # 允许自动回滚的最大分叉深度（超限触发 ErrReorgTooDeep）
-    # Maximum automatic fork rollback depth before triggering ErrReorgTooDeep.
+    # 允许自动回滚的最大分叉深度（超限触发 ErrReorgTooDeep 熔断拒绝删库）
+    # Maximum automatic fork rollback depth before ErrReorgTooDeep.
     max_reorg_depth: 64
-    # 单轮最多同步区块数
-    # Maximum blocks synced per iteration.
-    batch_size: 50
+    # 单轮最多同步区块数（若使用 Alchemy 免费档需调为 10；付费档可用 50）
+    # Maximum blocks synced per cycle (set to 10 on Alchemy Free tier).
+    batch_size: 20
     # 单次 JSON-RPC Batch 拉取区块头上限
     # Maximum headers fetched per JSON-RPC batch call.
-    header_batch_size: 25
-    # 追平后轮询间隔
-    # Polling interval when caught up.
-    poll_interval: 5s
+    header_batch_size: 20
+    # 追平后轮询间隔（以太坊约 12s 一块）
+    # Polling interval when caught up (~12s block time on Ethereum).
+    poll_interval: 12s
     # 单次 RPC 请求超时时间
     # Per-request RPC timeout.
     rpc_timeout: 15s
     # 可重试 RPC 错误的最大退避重试次数
     # Maximum backoff retry attempts for retryable RPC errors.
     rpc_max_retries: 3
-    # 挂载任务列表（上线前按实际业务配置）
-    # 注意每个任务的 start_block 规则（ETH / TRON / Solana 一致）：
-    #   - 0：首次无游标时从最新安全块开始；> 0：从指定高度开始（多任务取最小非零值）
-    #   - 仅在数据库 indexer_cursor 尚无该链游标时生效！一旦已运行有游标，修改 start_block 重启不会倒退重扫
-    #   - 生产环境严禁误从 0 创世块全扫，请先核对预期起步高度
-    # Attached indexing tasks (configure before enabling mainnet).
-    # Note on task start_block (same for EVM / TRON / Solana):
-    #   - 0 starts at safe head; > 0 starts at that height (min non-zero across enabled tasks)
-    #   - Applies ONLY when indexer_cursor has no cursor yet; restarts always resume from cursor+1
+    # 挂载任务列表
+    # Attached indexing tasks.
+    tasks:
+      # 全量 ERC-20 代币转账
+      # Full ERC-20 transfer indexing.
+      - task_key: mainnet_erc20_all
+        decoder: erc20_transfer
+        decoder_version: v1
+        scope: full
+        scope_params: {}
+        # 0 = 首次无游标时从最新 finalized 安全块起步；> 0 = 从指定高度起步
+        # 0 starts from latest finalized head; > 0 starts from that height (first run only).
+        start_block: 0
+        enabled: true
+
+      # 全量 ERC-721 NFT 转账（与 ERC-20 共用 Transfer Topic[0]，零额外 RPC）
+      # Full ERC-721 NFT transfers (shares Transfer topic0 with ERC-20, zero extra RPC).
+      - task_key: mainnet_erc721_all
+        decoder: erc721_transfer
+        decoder_version: v1
+        scope: full
+        scope_params: {}
+        start_block: 0
+        enabled: true
+
+      # 原生 ETH 外层转账（会显著增加 RPC 调用量，按需开启）
+      # Native ETH outer transfers (increases RPC usage significantly; enable only if needed).
+      - task_key: mainnet_native_eth
+        decoder: native_transfer
+        decoder_version: v1
+        scope: full
+        scope_params: {}
+        start_block: 0
+        enabled: false
+
+  # ----------------------------------------------------------------------------
+  # 2. 波场主网 / TRON Mainnet
+  # ----------------------------------------------------------------------------
+  - key: tron-mainnet
+    # TRON 适配器家族
+    # TRON adapter family.
+    adapter: tron
+    # 默认关闭；确认 .env.production 已配好 TRON_MAINNET_RPC_URL 与 TRON_MAINNET_API_KEY 后再改 true
+    # Disabled by default; set true after configuring TRON_MAINNET_RPC_URL and TRON_MAINNET_API_KEY.
+    enabled: false
+    # 波场主网 HTTP API（如 https://api.trongrid.io 或私有全节点）
+    # TRON mainnet HTTP API URL (e.g., https://api.trongrid.io or dedicated node).
+    rpc_url: ${TRON_MAINNET_RPC_URL}
+    # 缺口处理策略
+    # Gap policy (halt recommended in production).
+    gap_policy: halt
+    # 波场主网创世块 blockID 末 8 位（0x2b6653dc，启动强校验防混库）
+    # Last 8 hex chars of TRON mainnet genesis blockID (0x2b6653dc) for anti-mixup check.
+    expected_chain_id: "0x2b6653dc"
+    # 确认数缓冲（当 use_finalized_head=false 时生效）
+    # Confirmation lag fallback when use_finalized_head=false.
+    confirmations: 19
+    # 生产推荐追波场原生 solidified 固化高度（/walletsolidity/getnowblock）
+    # Prefer TRON native solidified head on mainnet.
+    use_finalized_head: true
+    # 最大自动分叉回滚深度
+    # Maximum automatic fork rollback depth.
+    max_reorg_depth: 64
+    # 单轮最多同步区块数（波场主网 3 秒一块，交易量较大，建议小批次平滑追块）
+    # Max blocks per cycle (TRON mainnet produces 1 block / 3s).
+    batch_size: 5
+    # 兼容占位字段（校验要求 > 0）
+    # Compatibility placeholder (must be > 0).
+    header_batch_size: 5
+    # 追平后轮询间隔
+    # Polling interval when caught up.
+    poll_interval: 6s
+    # 单次 HTTP 请求超时时间
+    # Per-request HTTP timeout.
+    rpc_timeout: 15s
+    # 可重试 HTTP 错误最大重试次数
+    # Max retries for transient HTTP errors.
+    rpc_max_retries: 3
+    # 挂载任务列表
+    # Attached indexing tasks.
+    tasks:
+      # 全量 TRC-20 代币转账（Base58 大小写保留，chain_token.token_type='TRC20'）
+      # Full TRC-20 token transfers (case-sensitive Base58, token_type='TRC20').
+      - task_key: tron_mainnet_trc20_all
+        decoder: trc20_transfer
+        decoder_version: v1
+        scope: full
+        scope_params: {}
+        # 0 = 首次无游标时从最新固化安全块起步；> 0 = 从指定高度起步
+        # 0 starts from latest solidified head; > 0 starts from that height (first run only).
+        start_block: 0
+        enabled: true
+
+      # 全量原生 TRX 转账（单位 sun，chain_token 自动初始化 NATIVE -> TRX / 6）
+      # Full native TRX transfers (sun units, NATIVE -> TRX / 6).
+      - task_key: tron_mainnet_native_trx
+        decoder: native_transfer
+        decoder_version: v1
+        scope: full
+        scope_params: {}
+        start_block: 0
+        enabled: true
+
+  # ----------------------------------------------------------------------------
+  # 3. Solana 主网（预留）/ Solana Mainnet (Phase 3 Placeholder)
+  # ----------------------------------------------------------------------------
+  - key: solana-mainnet
+    adapter: solana
+    enabled: false
+    rpc_url: ${SOLANA_MAINNET_RPC_URL}
+    commitment: finalized
     tasks: []
