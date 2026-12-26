@@ -8,6 +8,24 @@ An extensible **multi-chain indexing platform in Go** using **`go-ethereum` and 
 
 ---
 
+## Why Build This? (If All Data Is Already On-Chain)
+
+> **TL;DR: Blockchains store everything, but as an append-only ledger — not a queryable application database.**
+
+Just like payment details exist inside Stripe/PayPal yet businesses still sync them into PostgreSQL, this platform acts as a **unified Web3 data layer**:
+
+1. **Chains do not support efficient business queries**
+   Node RPCs lack `WHERE`, `ORDER BY`, and secondary indexes — you cannot cheaply ask *"show the last 20 USDT transfers for address X"*. Persisting into PostgreSQL with keyset indexes keeps deep pagination in the **single-digit millisecond** range.
+2. **Direct RPC reads are slow, expensive, and rate-limited**
+   Letting end users hit Alchemy, Infura, or TronGrid directly quickly causes `429` throttling and high bills. Fetching **each block once, fanning out in memory, and serving reads from PostgreSQL** minimizes external RPC cost.
+3. **Chains do not push notifications and can reorg**
+   - **Proactive delivery**: Matching a `watched_address` atomically enqueues an **HMAC-SHA256 signed webhook** with exponential backoff retries (for deposits, order settlement, and alerts).
+   - **Reliability**: Confirmation lag / native `finalized` heads, `parentHash` **reorg rollback with depth guards**, resumable cursors, and global unique constraints prevent missed or duplicated credits.
+4. **Unified schema & API across heterogeneous chains**
+   EVM (`0x` + JSON-RPC + logs), TRON (case-sensitive Base58 `T...` + HTTP API), and Solana (slots + instructions) are normalized into one `chain_transfer` schema and REST API so downstream services stay decoupled.
+
+---
+
 ## Current Status
 
 - **Phase 1 (EVM Sepolia Vertical Slice) complete — all legacy V1 code removed**:
@@ -19,9 +37,9 @@ An extensible **multi-chain indexing platform in Go** using **`go-ethereum` and 
   - `internal/webhook/`: HMAC-SHA256 signing (`X-Indexer-Signature`), exponential backoff dispatcher, and DB-backed retry worker wired into graceful shutdown.
   - `internal/observability/{logging,metrics}`: `slog` text/json logger with URL redaction and zero-dependency Prometheus `/metrics` (including `indexer_rpc_failovers_total` and `indexer_sync_gaps_total`).
   - `internal/api`: Stdlib `net/http` server exposing `/healthz`, `/metrics`, HMAC-SHA256 login (`/api/v1/auth/*`), query endpoints (`/api/v1/{chains,status,tasks,transfers}`), admin CRUD (`/api/v1/{watched-addresses,webhooks,webhook-deliveries,failed-events}`), dual-mode backfill routes (`/api/v1/{backfill-config,backfill-jobs}`), and sync gap routes (`/api/v1/sync-gaps`).
-  - `web/`: Modular **Vue 3 + `vue-router` + TypeScript + `viem`** admin console (9 views: login, overview, transfers, tasks, watched addresses, **RPC backfill**, **Alchemy backfill**, webhooks, DLQ, and MetaMask wallet demo).
-- **Phase 2 (TRON Nile Adapter) implemented & verified live (read-only)**:
-  - `internal/chains/tron/{address,client,finality,decoder,planner,scanner,trongrid}`: stdlib Base58Check codec preserving casing, HTTP JSON-API client (genesis anti-mixup `0xcd8690dc`, `/walletsolidity/getnowblock` solidified head, optional `TRON-PRO-API-KEY`), `tron/trc20_transfer@v1` & `tron/native_transfer@v1` decoders, failed-tx filtering, and `trongrid` `HistoryProvider` plugin with block-height resolution.
+  - `web/`: Modular **Vue 3 + `vue-router` + TypeScript + `viem`** admin console (11 views: login, overview, transfers, tasks, watched addresses, **RPC backfill**, **API backfill (Alchemy / TronGrid)**, webhooks, DLQ, **sync gaps**, and MetaMask wallet demo, with a dark-theme global chain switcher).
+- **Phase 2 (TRON Nile Adapter) implemented & verified live alongside Sepolia**:
+  - `internal/chains/tron/{address,client,finality,decoder,planner,scanner,tokenmeta,trongrid}`: stdlib Base58Check codec preserving casing, HTTP JSON-API client (genesis anti-mixup `0xcd8690dc`, `/walletsolidity/getnowblock` solidified head, optional `TRON-PRO-API-KEY`), `tron/trc20_transfer@v1` & `tron/native_transfer@v1` decoders, failed-tx filtering, shared `tokenmeta.Worker` enrichment (`TRX/6` & `TRC-20`, with `chain_token.token_type` classified as `ERC20`/`TRC20`/`SPL`), and `trongrid` `HistoryProvider` plugin with block-height resolution.
 - **Scaffolded for Later Phases**: `internal/engine/finality`, `api/{handler,router}`, and `chains/solana` (Phase 3).
 
 ---

@@ -8,6 +8,24 @@
 
 ---
 
+## 为什么要做这个？（链上都能查，为什么还要自建索引平台？）
+
+> **一句话总结：链上确实什么都有，但它只是一本按时间顺序记账的“流水账”，不是能直接给业务系统用的“数据库”。**
+
+就像所有支付明细都在微信/支付宝账单里，但公司财务系统依然要把流水同步进自己的 PostgreSQL——这个项目做的就是 **Web3 版的统一数据中台**：
+
+1. **链上没法按业务条件高速查询**
+   链节点 RPC 没有 `WHERE`、`ORDER BY` 和二级索引，无法直接查询“某个地址过去半年收过哪些 USDT 转账，按时间倒序每页 20 条”。落库并建立 Keyset 组合索引后，百万/千万级翻页都能保持**毫秒级**响应。
+2. **直接打 RPC 又慢、又贵、还易被限流**
+   如果每个用户刷新页面都去请求 Alchemy / Infura / TronGrid，不仅延迟高、容易触发 `429` 限流，商业额度账单也会失控。索引器做到 **“每块只采集 1 次 → 内存扇出多任务 → 入库供业务高并发查询”**，把外部 RPC 成本压到最低。
+3. **链上不会主动通知业务，还会分叉与漏单**
+   - **主动推送**：命中监听地址（`watched_address`）时，同事务自动入队并以 **HMAC-SHA256 签名 Webhook** 推送并退避重试（充币上账、订单确认、告警联动）。
+   - **数据可靠**：内建确认数缓冲 / `finalized` 固化高度、`parentHash` **Reorg 自动回滚与深度安全阀**、断点续扫游标及全局硬唯一索引防重，避免漏单或重复入账。
+4. **屏蔽多链差异，业务只对接一套模型与 API**
+   以太坊是 `0x` + JSON-RPC + Log，波场是 `T...`（区分大小写 Base58）+ HTTP API，Solana 则是 Slot + 指令。本平台把异构链统一清洗为同一套 `chain_transfer` 表结构与 REST API，新增链时业务方几乎无需改代码。
+
+---
+
 ## 当前状态
 
 - **Phase 1（EVM Sepolia 闭环）已全部落地并移除所有 V1 兼容代码**：
@@ -19,10 +37,10 @@
   - `internal/webhook/`：HMAC-SHA256 签名（`X-Indexer-Signature`）、指数退避重试投递器与 DB 持久化队列 Worker（均已接入优雅停机）。
   - `internal/observability/{logging,metrics}`：`slog` text/json + URL 脱敏、零依赖 Prometheus 文本格式 `/metrics`（含 `indexer_rpc_failovers_total`、`indexer_sync_gaps_total`）。
   - `internal/api`：纯标准库 `net/http` 提供 `/healthz`、`/metrics`、HMAC-SHA256 登录鉴权（`/api/v1/auth/*`）、查询接口（`/api/v1/{chains,status,tasks,transfers}`）、管理 CRUD（`/api/v1/{watched-addresses,webhooks,webhook-deliveries,failed-events}`）、双模式回填接口（`/api/v1/{backfill-config,backfill-jobs}`）以及同步缺口接口（`/api/v1/sync-gaps`）。
-  - `web/`：模块化 **Vue 3 + `vue-router` + TypeScript + `viem`** 管理后台（共 9 个视图：登录、概览、转账流水、任务与游标、监听地址、**补历史 (RPC)**、**补历史 (Alchemy)**、Webhook 管理、死信队列、钱包演示）。
+  - `web/`：模块化 **Vue 3 + `vue-router` + TypeScript + `viem`** 管理后台（共 11 个视图：登录、概览、转账流水、任务与游标、监听地址、**补历史 (RPC)**、**补历史 (API：Alchemy / TronGrid)**、Webhook 管理、死信队列、**同步缺口**、钱包演示；顶部支持暗色多链切换下拉框与历史只读链查看）。
+- **Phase 2（TRON Nile 异构链适配器）已实现并通过与 Sepolia 的双链并行实链入库验收**：
+  - `internal/chains/tron/{address,client,finality,decoder,planner,scanner,tokenmeta,trongrid}`：纯标准库 Base58Check 编解码（严格保留大小写）、全节点 HTTP JSON-API 客户端（创世防混库 `0xcd8690dc`、`/walletsolidity/getnowblock` 固化高度、可选 `TRON-PRO-API-KEY`）、`tron/trc20_transfer@v1` 与 `tron/native_transfer@v1` 解码器、失败交易过滤、跨链复用 `tokenmeta.Worker`（自动补全 `TRX/6` 与 `TRC-20` 代币，数据库按链家族区分 `ERC20`/`TRC20`/`SPL`）及 `trongrid` 历史回填插件。
 - **待扩展模块（占位骨架）**：`internal/engine/finality`、`api/{handler,router}`、`chains/solana`（Phase 3）。
-- **Phase 2（TRON Nile 异构链适配器）已实现并通过实链只读验收**：
-  - `internal/chains/tron/{address,client,finality,decoder,planner,scanner,trongrid}`：纯标准库 Base58Check 编解码（严格保留大小写）、全节点 HTTP JSON-API 客户端（创世防混库 `0xcd8690dc`、`/walletsolidity/getnowblock` 固化高度、可选 `TRON-PRO-API-KEY`）、`tron/trc20_transfer@v1` 与 `tron/native_transfer@v1` 解码器、失败交易过滤与 `trongrid` 历史回填插件（自动补齐 TRC-20 缺失的区块高度）。
 
 ---
 
