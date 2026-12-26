@@ -11,6 +11,10 @@ import (
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/decoder"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/mapper"
 	evmscanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/scanner"
+	tronclient "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/tron/client"
+	trondeco "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/tron/decoder"
+	tronscanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/tron/scanner"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/tron/trongrid"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/backfill"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/scope"
@@ -240,4 +244,157 @@ func parseBackfillCategories(cats []string) (erc20, erc721, native bool) {
 		}
 	}
 	return erc20, erc721, native
+}
+
+// tronRPCHistoryAdapter 将 TRON HTTP 客户端与 TRONScanner 适配为 backfill.RPCHistoryScanner。
+// tronRPCHistoryAdapter adapts a TRON client and TRONScanner to backfill.RPCHistoryScanner.
+type tronRPCHistoryAdapter struct {
+	// 底层波场节点客户端。
+	// Underlying TRON HTTP client.
+	client *tronclient.Client
+	// 波场区块与事件扫描器。
+	// TRON block and event scanner.
+	scanner *tronscanner.TRONScanner
+	// TRC-20 解码器。
+	// TRC-20 decoder.
+	trc20 *trondeco.TRC20TransferDecoder
+	// 原生 TRX 解码器。
+	// Native TRX decoder.
+	trx *trondeco.TRXTransferDecoder
+}
+
+// newTRONRPCHistoryAdapter 创建波场标准节点历史回填适配器。
+// newTRONRPCHistoryAdapter constructs a TRON RPC backfill adapter.
+func newTRONRPCHistoryAdapter(client *tronclient.Client, scanner *tronscanner.TRONScanner) *tronRPCHistoryAdapter {
+	return &tronRPCHistoryAdapter{
+		client:  client,
+		scanner: scanner,
+		trc20:   trondeco.NewTRC20TransferDecoder(),
+		trx:     trondeco.NewTRXTransferDecoder(),
+	}
+}
+
+// LatestHeight 返回当前波场最新区块高度。
+// LatestHeight returns the latest TRON block height.
+func (a *tronRPCHistoryAdapter) LatestHeight(ctx context.Context) (uint64, error) {
+	return a.client.LatestHeight(ctx)
+}
+
+// ResolveTimeRange 复用二分查找将起止时间（Unix 秒）换算为波场区块高度区间。
+// ResolveTimeRange binary-searches TRON block heights for the given Unix timestamp range.
+func (a *tronRPCHistoryAdapter) ResolveTimeRange(ctx context.Context, head uint64, fromUnix, toUnix int64) (uint64, uint64, error) {
+	return blocktime.ResolveRange(ctx, a.client, head, fromUnix, toUnix)
+}
+
+// FetchBlocks 批量获取指定区间的波场规范区块摘要。
+// FetchBlocks fetches canonical TRON block summaries over [fromHeight, toHeight].
+func (a *tronRPCHistoryAdapter) FetchBlocks(ctx context.Context, fromHeight, toHeight uint64) ([]model.RawBlock, error) {
+	return a.scanner.FetchBlocks(ctx, fromHeight, toHeight)
+}
+
+// ScanRange 按目标地址集合与资产类别扫描指定区间并返回标准化 TRC-20 / TRX 转账记录。
+// ScanRange scans [fromHeight, toHeight] and decodes matching TRC-20 and TRX transfers.
+func (a *tronRPCHistoryAdapter) ScanRange(ctx context.Context, fromHeight, toHeight uint64, addresses, categories []string) ([]model.DecodedRecord, error) {
+	wantTRC20, wantTRX := parseTRONBackfillCategories(categories)
+	var topics []string
+	if wantTRC20 {
+		topics = append(topics, trondeco.TopicTRC20Transfer)
+	}
+	if wantTRX {
+		topics = append(topics, trondeco.TopicNativeTRX)
+	}
+	if len(topics) == 0 {
+		return nil, nil
+	}
+	rawEvents, err := a.scanner.FetchEvents(ctx, model.QueryPlan{
+		FromHeight:    fromHeight,
+		ToHeight:      toHeight,
+		FullScan:      true,
+		TopicsOrTypes: topics,
+	})
+	if err != nil {
+		return nil, err
+	}
+	addrScope := scope.NewAddressScope(addresses)
+	var records []model.DecodedRecord
+	for i := range rawEvents {
+		ev := &rawEvents[i]
+		ok, err := addrScope.Match(ctx, ev)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		if wantTRX && ev.TopicOrType == trondeco.TopicNativeTRX {
+			recs, err := a.trx.Decode(ctx, ev)
+			if err != nil {
+				return nil, err
+			}
+			records = append(records, recs...)
+			continue
+		}
+		if wantTRC20 && ev.TopicOrType == trondeco.TopicTRC20Transfer {
+			recs, err := a.trc20.Decode(ctx, ev)
+			if err != nil {
+				return nil, err
+			}
+			records = append(records, recs...)
+		}
+	}
+	return records, nil
+}
+
+// parseTRONBackfillCategories 解析波场回填任务选择的资产类别（空集合默认 TRC-20 与 TRX）。
+// parseTRONBackfillCategories parses category filters for TRON rpc_range backfills.
+func parseTRONBackfillCategories(cats []string) (wantTRC20, wantTRX bool) {
+	if len(cats) == 0 {
+		return true, true
+	}
+	for _, raw := range cats {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "trc20", "erc20":
+			wantTRC20 = true
+		case "trx", "native", "external":
+			wantTRX = true
+		}
+	}
+	return wantTRC20, wantTRX
+}
+
+// resolveTRONAPIKey 从环境变量读取对应波场网络的 TronGrid API Key（可选，留空走公开限额）。
+// resolveTRONAPIKey resolves the optional TronGrid API key env var for a TRON network.
+func resolveTRONAPIKey(network string) string {
+	upper := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(network), "-", "_"))
+	if strings.Contains(upper, "NILE") {
+		if val := strings.TrimSpace(os.Getenv("TRON_NILE_API_KEY")); val != "" {
+			return val
+		}
+	} else if strings.Contains(upper, "MAINNET") {
+		if val := strings.TrimSpace(os.Getenv("TRON_MAINNET_API_KEY")); val != "" {
+			return val
+		}
+	}
+	return strings.TrimSpace(os.Getenv("TRONGRID_API_KEY"))
+}
+
+// buildTRONHistoryProviders 构建并挂载 trongrid 历史回填插件（复用节点客户端补齐 TRC-20 缺失的区块高度）。
+// buildTRONHistoryProviders registers the TronGrid HistoryProvider plugin backed by node block-height lookups.
+func buildTRONHistoryProviders(baseURL, apiKey string, timeout time.Duration, node *tronclient.Client) *backfill.HistoryProviderRegistry {
+	reg := backfill.NewHistoryProviderRegistry()
+	cli := trongrid.NewClient(baseURL, trongrid.Options{
+		APIKey:      apiKey,
+		Timeout:     timeout,
+		MinInterval: 600 * time.Millisecond,
+		MaxRetries:  3,
+		BlockHeightResolver: func(ctx context.Context, txID string) (uint64, error) {
+			info, err := node.GetTransactionInfoByID(ctx, txID)
+			if err != nil {
+				return 0, err
+			}
+			return info.BlockNumber, nil
+		},
+	})
+	_ = reg.Register(cli)
+	return reg
 }

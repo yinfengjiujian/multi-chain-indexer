@@ -6,10 +6,20 @@ import StatusBadge from '@/components/StatusBadge.vue'
 import TransferDetailDrawer from '@/components/TransferDetailDrawer.vue'
 import { useIndexerData } from '@/composables/useIndexerData'
 import type { TransferItem } from '@/types/indexer'
-import { shortHash } from '@/utils/format'
+import { formatTokenAmount, shortHash } from '@/utils/format'
 
 const router = useRouter()
-const { status, tasks, sampleTransfers, enabledTaskCount, totalReorgs } = useIndexerData()
+const {
+  chains,
+  activeChain,
+  activeNetwork,
+  status,
+  tasks,
+  sampleTransfers,
+  enabledTaskCount,
+  totalReorgs,
+  selectNetwork,
+} = useIndexerData()
 const selectedRow = ref<TransferItem | null>(null)
 
 function goTransfersWithQuery(query: Record<string, string>) {
@@ -19,11 +29,37 @@ function goTransfersWithQuery(query: Record<string, string>) {
 </script>
 
 <template>
+  <section v-if="chains.length > 0" class="card" style="padding: 12px 16px; margin-bottom: 14px">
+    <div class="cell-inline" style="flex-wrap: wrap; gap: 8px">
+      <span style="font-size: 13px; color: var(--muted)">数据库已接入网络（点击切换）：</span>
+      <button
+        v-for="c in chains"
+        :key="c.network"
+        type="button"
+        class="mini-btn"
+        :style="
+          c.network === activeNetwork
+            ? 'border-color: var(--accent); background: var(--accent-bg); color: var(--text); font-weight: 600'
+            : ''
+        "
+        @click="selectNetwork(c.network)"
+      >
+        {{ c.network }}
+        <span style="margin-left: 4px; opacity: 0.75">
+          ({{ c.active ? '采集中' : '历史只读' }})
+        </span>
+      </button>
+    </div>
+  </section>
+
   <section class="stats-grid">
     <div class="card">
-      <div class="stat-label">链网络 / Network ID</div>
+      <div class="stat-label">当前链网络 / Network ID</div>
       <div class="stat-value">{{ status?.network || '—' }}</div>
-      <div class="stat-sub">chainNetworkId: {{ status?.chainNetworkId ?? '—' }}</div>
+      <div class="stat-sub">
+        chainNetworkId: {{ status?.chainNetworkId ?? '—' }}
+        <span v-if="activeChain && !activeChain.active"> · 仅查看数据库历史</span>
+      </div>
     </div>
     <div class="card">
       <div class="stat-label">已同步高度</div>
@@ -33,7 +69,9 @@ function goTransfersWithQuery(query: Record<string, string>) {
     <div class="card">
       <div class="stat-label">链头高度 / Lag</div>
       <div class="stat-value">{{ status?.chainHead ?? '—' }} / {{ status?.lag ?? '—' }}</div>
-      <div class="stat-sub">含确认数缓冲（默认 6 块）</div>
+      <div class="stat-sub">
+        {{ activeChain && !activeChain.active ? '当前未开启实时采集' : '实时链头延迟' }}
+      </div>
     </div>
     <div class="card">
       <div class="stat-label">启用任务 / 累计 Reorg</div>
@@ -73,14 +111,16 @@ function goTransfersWithQuery(query: Record<string, string>) {
           >
             <td class="mono">{{ row.blockHeight }}</td>
             <td>
-              <StatusBadge :variant="row.transferType === 'NFT' ? 'nft' : 'token'">
+              <StatusBadge :variant="row.transferType === 'NFT' ? 'nft' : row.transferType === 'NATIVE' ? 'ok' : 'token'">
                 {{ row.transferType }}
               </StatusBadge>
             </td>
             <td class="mono">{{ row.taskKey }}</td>
             <td class="mono">{{ shortHash(row.txHash, 10, 6) }}</td>
             <td class="mono">{{ shortHash(row.fromAddress, 6, 4) }} → {{ shortHash(row.toAddress, 6, 4) }}</td>
-            <td class="mono amount">{{ row.amountRaw }}</td>
+            <td class="mono amount" :title="row.amountRaw">
+              {{ row.tokenDecimals ? formatTokenAmount(row.amountRaw, row.tokenDecimals, row.tokenSymbol) : row.amountRaw }}
+            </td>
           </tr>
         </tbody>
       </table>
@@ -89,6 +129,7 @@ function goTransfersWithQuery(query: Record<string, string>) {
 
   <TransferDetailDrawer
     :row="selectedRow"
+    :network="status?.network"
     @close="selectedRow = null"
     @filter-address="(a) => goTransfersWithQuery({ address: a })"
     @filter-token="(t) => goTransfersWithQuery({ token: t })"

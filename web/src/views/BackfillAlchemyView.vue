@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import StatusBadge from '@/components/StatusBadge.vue'
 import { useAuth } from '@/composables/useAuth'
@@ -25,11 +25,21 @@ const watchedList = ref<WatchedAddress[]>([])
 const addressesText = ref('')
 const fromHeight = ref('0')
 const toHeight = ref('0')
+const isTRON = computed(() => cfg.value?.chainType === 'tron')
+const activeMode = computed<'alchemy' | 'trongrid'>(() => (isTRON.value ? 'trongrid' : 'alchemy'))
+const providerReady = computed(() => {
+  if (!cfg.value) return false
+  if (isTRON.value) return Boolean(cfg.value.providers?.includes('trongrid'))
+  return Boolean(cfg.value.alchemyReady || cfg.value.providers?.includes('alchemy'))
+})
+const providerTitle = computed(() => (isTRON.value ? 'TronGrid' : 'Alchemy'))
 const taskKey = ref('backfill_alchemy')
 const catExternal = ref(true)
 const catInternal = ref(true)
 const catERC20 = ref(true)
 const catERC721 = ref(true)
+const catTRX = ref(true)
+const catTRC20 = ref(true)
 
 const jobs = ref<BackfillJob[]>([])
 const loading = ref(false)
@@ -49,12 +59,17 @@ async function loadData() {
   loading.value = true
   errorMsg.value = ''
   try {
-    const [cfgRes, jobRes, waRes] = await Promise.all([
-      fetchBackfillConfig(),
-      fetchBackfillJobs('alchemy'),
+    const cfgRes = await fetchBackfillConfig()
+    const prevChain = cfg.value?.chainType
+    cfg.value = cfgRes
+    const mode: 'alchemy' | 'trongrid' = cfgRes.chainType === 'tron' ? 'trongrid' : 'alchemy'
+    if (prevChain !== cfgRes.chainType) {
+      taskKey.value = mode === 'trongrid' ? 'backfill_trongrid' : 'backfill_alchemy'
+    }
+    const [jobRes, waRes] = await Promise.all([
+      fetchBackfillJobs(mode),
       fetchWatchedAddresses(),
     ])
-    cfg.value = cfgRes
     jobs.value = jobRes.items ?? []
     watchedList.value = waRes.items ?? []
   } catch (err) {
@@ -84,10 +99,15 @@ async function handleSubmit() {
     return
   }
   const categories: string[] = []
-  if (catExternal.value) categories.push('external')
-  if (catInternal.value) categories.push('internal')
-  if (catERC20.value) categories.push('erc20')
-  if (catERC721.value) categories.push('erc721')
+  if (isTRON.value) {
+    if (catTRX.value) categories.push('trx')
+    if (catTRC20.value) categories.push('trc20')
+  } else {
+    if (catExternal.value) categories.push('external')
+    if (catInternal.value) categories.push('internal')
+    if (catERC20.value) categories.push('erc20')
+    if (catERC721.value) categories.push('erc721')
+  }
   if (categories.length === 0) {
     errorMsg.value = '请至少选择一种资产类别'
     return
@@ -97,14 +117,14 @@ async function handleSubmit() {
   errorMsg.value = ''
   try {
     await createBackfillJob({
-      mode: 'alchemy',
-      taskKey: taskKey.value.trim() || 'backfill_alchemy',
+      mode: activeMode.value,
+      taskKey: taskKey.value.trim() || (isTRON.value ? 'backfill_trongrid' : 'backfill_alchemy'),
       addresses,
       categories,
       fromHeight: Number(fromHeight.value || 0),
       toHeight: Number(toHeight.value || 0),
     })
-    showToast('Alchemy 精准回填任务已创建，后台将自动按 1.5 req/s 限速翻页回填')
+    showToast(`${providerTitle.value} 精准回填任务已创建，后台将自动限速翻页回填`)
     await loadData()
   } catch (err) {
     await handleAuthOrError(err)
@@ -143,22 +163,27 @@ onMounted(() => {
 <template>
   <section class="card" style="padding: 14px 18px; margin-bottom: 14px; font-size: 13px; line-height: 1.6">
     <div class="panel-head" style="margin-bottom: 4px">
-      <strong>方案二说明 · Alchemy 精准全历史回填（<code>alchemy_getAssetTransfers</code>）</strong>
-      <StatusBadge :variant="cfg?.alchemyReady ? 'ok' : 'err'" dot>
-        {{ cfg?.alchemyReady ? 'Alchemy API 已就绪' : '未配置 ALCHEMY_*_RPC_URL' }}
+      <strong>方案二说明 · {{ providerTitle }} 精准全历史回填（<code>{{ isTRON ? 'TronGrid REST v1' : 'alchemy_getAssetTransfers' }}</code>）</strong>
+      <StatusBadge :variant="providerReady ? 'ok' : 'err'" dot>
+        {{ providerReady ? `${providerTitle} API 已就绪` : `未配置 ${providerTitle} 节点` }}
       </StatusBadge>
     </div>
     <div style="color: var(--muted)">
-      适用于拉取老地址<strong>从创世块（0）至今的全部历史交易</strong>（含外层原生 ETH、合约内部转账 Internal Tx、ERC-20 与 ERC-721），后台自动按 <strong>from / to 双向分页 + 限速（~1.5 req/s）</strong> 并补拉真实规范区块头，<strong>绝不触碰主游标 indexer_cursor</strong>。
-      <span v-if="cfg && !cfg.alchemyReady">
-        请先在 <code>.env</code> 配置 <code>{{ cfg.expectedEnvHint }}</code> 后重启 indexer。
-      </span>
+      <template v-if="isTRON">
+        适用于拉取波场地址<strong>历史 TRC-20 与原生 TRX 转账</strong>，后台自动按 <strong>from / to 双向分页 + 限速</strong> 并补齐真实区块高度，<strong>绝不触碰主游标 indexer_cursor</strong>。
+      </template>
+      <template v-else>
+        适用于拉取老地址<strong>从创世块（0）至今的全部历史交易</strong>（含外层原生 ETH、合约内部转账 Internal Tx、ERC-20 与 ERC-721），后台自动按 <strong>from / to 双向分页 + 限速（~1.5 req/s）</strong> 并补拉真实规范区块头，<strong>绝不触碰主游标 indexer_cursor</strong>。
+        <span v-if="cfg && !providerReady">
+          请先在 <code>.env</code> 配置 <code>{{ cfg.expectedEnvHint }}</code> 后重启 indexer。
+        </span>
+      </template>
     </div>
   </section>
 
   <form class="card" style="padding: 16px 18px; margin-bottom: 14px" @submit.prevent="handleSubmit">
     <div class="panel-head" style="margin-bottom: 10px">
-      <h3 class="panel-title">创建 Alchemy 全历史回填任务</h3>
+      <h3 class="panel-title">创建 {{ providerTitle }} 全历史回填任务</h3>
       <button type="button" class="mini-btn" @click="importWatchedAddresses">从「监听地址」一键导入启用地址</button>
     </div>
 
@@ -170,7 +195,7 @@ onMounted(() => {
         rows="3"
         class="mono"
         placeholder="0x1111...&#10;0x2222..."
-        style="width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 12px"
+        style="width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 12px; background: var(--bg); color: var(--text)"
       />
     </div>
 
@@ -190,20 +215,24 @@ onMounted(() => {
     </div>
 
     <div
-      style="margin-bottom: 12px; padding: 10px 12px; border-radius: 6px; background: #ecfdf5; border: 1px solid #10b981; color: #065f46; font-size: 12.5px; line-height: 1.55"
+      style="margin-bottom: 12px; padding: 10px 12px; border-radius: 8px; background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(52, 211, 153, 0.35); color: #a7f3d0; font-size: 12.5px; line-height: 1.55"
     >
       <strong>✓ 已开启自动去重：</strong>Alchemy 的 <code>external</code> 原生转账归一化为 <code>tx</code>，<code>erc20 / erc721</code> 自动提取真实 <code>logIndex</code>，与实时扫描<strong>自动按 <code>(tx_hash, event_index)</code> 去重</strong>；<code>internal</code> 等无日志序号记录按业务五元组兜底去重，<strong>同一笔交易不会重复存储</strong>。
     </div>
 
     <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px">
-      <div class="cell-inline" style="gap: 16px; font-size: 13px">
+      <div v-if="isTRON" class="cell-inline" style="gap: 16px; font-size: 13px">
+        <label class="toggle"><input v-model="catTRX" type="checkbox" /> trx（原生 TRX）</label>
+        <label class="toggle"><input v-model="catTRC20" type="checkbox" /> trc20</label>
+      </div>
+      <div v-else class="cell-inline" style="gap: 16px; font-size: 13px">
         <label class="toggle"><input v-model="catExternal" type="checkbox" /> external（原生 ETH）</label>
         <label class="toggle"><input v-model="catInternal" type="checkbox" /> internal（内部转账）</label>
         <label class="toggle"><input v-model="catERC20" type="checkbox" /> erc20</label>
         <label class="toggle"><input v-model="catERC721" type="checkbox" /> erc721</label>
       </div>
-      <button type="submit" class="primary" :disabled="submitting || !cfg?.alchemyReady">
-        {{ submitting ? '创建中...' : '启动 Alchemy 全历史回填' }}
+      <button type="submit" class="primary" :disabled="submitting || !providerReady">
+        {{ submitting ? '创建中...' : `启动 ${providerTitle} 全历史回填` }}
       </button>
     </div>
   </form>
@@ -212,7 +241,7 @@ onMounted(() => {
 
   <section class="card table-card">
     <div class="panel-head" style="padding: 14px 16px 0">
-      <h3 class="panel-title">Alchemy 回填任务列表（共 {{ jobs.length }} 条）</h3>
+      <h3 class="panel-title">{{ providerTitle }} 回填任务列表（共 {{ jobs.length }} 条）</h3>
       <span style="font-size: 12px; color: var(--muted)">保存 pageKey 断点，支持进程重启续拉与幂等去重</span>
     </div>
     <div class="table-wrap">
@@ -232,7 +261,7 @@ onMounted(() => {
         </thead>
         <tbody>
           <tr v-if="!loading && jobs.length === 0">
-            <td colspan="9" class="empty">暂无 Alchemy 回填任务</td>
+            <td colspan="9" class="empty">暂无 {{ providerTitle }} 回填任务</td>
           </tr>
           <tr v-for="j in jobs" :key="j.id">
             <td class="mono">{{ j.id }}</td>

@@ -8,8 +8,18 @@ import { useIndexerData } from '@/composables/useIndexerData'
 const route = useRoute()
 const router = useRouter()
 const { currentUser, signOut } = useAuth()
-const { healthy, refreshing, globalError, autoRefresh, refreshAll, setAutoRefresh, stopPolling } =
-  useIndexerData()
+const {
+  healthy,
+  chains,
+  activeNetwork,
+  refreshing,
+  globalError,
+  autoRefresh,
+  refreshAll,
+  selectNetwork,
+  setAutoRefresh,
+  stopPolling,
+} = useIndexerData()
 
 const navItems = [
   { to: '/overview', label: '系统概览', icon: '📊' },
@@ -17,7 +27,7 @@ const navItems = [
   { to: '/tasks', label: '任务与游标', icon: '🧩' },
   { to: '/watched-addresses', label: '监听地址', icon: '👁' },
   { to: '/backfill/rpc', label: '补历史 (RPC)', icon: '🕰' },
-  { to: '/backfill/alchemy', label: '补历史 (Alchemy)', icon: '⚡' },
+  { to: '/backfill/alchemy', label: '补历史 (API)', icon: '⚡' },
   { to: '/webhooks', label: 'Webhook 管理', icon: '🔔' },
   { to: '/dlq', label: '死信队列', icon: '🧯' },
   { to: '/sync-gaps', label: '同步缺口', icon: '🩹' },
@@ -37,6 +47,14 @@ async function handleLogout() {
   stopPolling()
   signOut()
   await router.push({ name: 'login' })
+}
+
+async function handleNetworkChange(e: Event) {
+  const next = (e.target as HTMLSelectElement).value
+  const ok = await selectNetwork(next)
+  if (!ok) {
+    await router.push({ name: 'login' })
+  }
 }
 
 function handleToggleAutoRefresh(e: Event) {
@@ -88,7 +106,20 @@ onBeforeUnmount(() => {
 
     <div class="main-area">
       <header class="topbar">
-        <h2>{{ pageTitle }}</h2>
+        <div class="cell-inline" style="gap: 12px">
+          <h2>{{ pageTitle }}</h2>
+          <select
+            v-if="chains.length > 0"
+            :value="activeNetwork"
+            aria-label="切换链网络"
+            class="network-select"
+            @change="handleNetworkChange"
+          >
+            <option v-for="c in chains" :key="c.network" :value="c.network">
+              {{ c.active ? '●' : '○' }} {{ c.network }}（{{ c.active ? '采集中' : '历史只读' }}）
+            </option>
+          </select>
+        </div>
         <div class="topbar-actions">
           <StatusBadge :variant="healthy ? 'ok' : healthy === false ? 'err' : 'muted'" dot>
             {{ healthy ? 'API 在线' : healthy === false ? 'API 离线' : '检查中' }}

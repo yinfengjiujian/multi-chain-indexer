@@ -20,7 +20,9 @@ An extensible **multi-chain indexing platform in Go** using **`go-ethereum` and 
   - `internal/observability/{logging,metrics}`: `slog` text/json logger with URL redaction and zero-dependency Prometheus `/metrics` (including `indexer_rpc_failovers_total` and `indexer_sync_gaps_total`).
   - `internal/api`: Stdlib `net/http` server exposing `/healthz`, `/metrics`, HMAC-SHA256 login (`/api/v1/auth/*`), query endpoints (`/api/v1/{chains,status,tasks,transfers}`), admin CRUD (`/api/v1/{watched-addresses,webhooks,webhook-deliveries,failed-events}`), dual-mode backfill routes (`/api/v1/{backfill-config,backfill-jobs}`), and sync gap routes (`/api/v1/sync-gaps`).
   - `web/`: Modular **Vue 3 + `vue-router` + TypeScript + `viem`** admin console (9 views: login, overview, transfers, tasks, watched addresses, **RPC backfill**, **Alchemy backfill**, webhooks, DLQ, and MetaMask wallet demo).
-- **Scaffolded for Later Phases**: `internal/engine/finality`, `api/{handler,router}`, and `chains/{tron,solana}` (Phase 2/3).
+- **Phase 2 (TRON Nile Adapter) implemented & verified live (read-only)**:
+  - `internal/chains/tron/{address,client,finality,decoder,planner,scanner,trongrid}`: stdlib Base58Check codec preserving casing, HTTP JSON-API client (genesis anti-mixup `0xcd8690dc`, `/walletsolidity/getnowblock` solidified head, optional `TRON-PRO-API-KEY`), `tron/trc20_transfer@v1` & `tron/native_transfer@v1` decoders, failed-tx filtering, and `trongrid` `HistoryProvider` plugin with block-height resolution.
+- **Scaffolded for Later Phases**: `internal/engine/finality`, `api/{handler,router}`, and `chains/solana` (Phase 3).
 
 ---
 
@@ -56,7 +58,7 @@ multi-chain-indexer/
 │   │   └── backfill/            # Dual-mode historical backfill worker (rpc_range + alchemy)
 │   ├── chains/
 │   │   ├── evm/{client,planner,scanner,decoder,mapper,finality,tokenmeta,blocktime,alchemy}/
-│   │   ├── tron/                # [reserved] Phase 2
+│   │   ├── tron/                # address / client / finality / decoder / planner / scanner / trongrid
 │   │   └── solana/              # [reserved] Phase 3
 │   ├── storage/{postgres,memory}/
 │   ├── api/                     # server.go + auth.go + admin.go + backfill.go + middleware/
@@ -121,10 +123,20 @@ docker compose config -q
 | `GET /api/v1/backfill-config`, `GET/POST /api/v1/backfill-jobs`, `POST /api/v1/backfill-jobs/{id}/cancel` | Manage dual-mode backfill jobs (`rpc_range` and `alchemy`) |
 | `GET /api/v1/sync-gaps`, `POST /api/v1/sync-gaps/{id}/status` | Inspect sync gaps (pruned history ranges) and update status (`open`/`backfilling`/`resolved`/`ignored`) |
 
-### Optional Environment Variables (Alchemy Backfill)
+### Optional Environment Variables (Backfill & TRON Nile)
 
 - `ALCHEMY_SEPOLIA_RPC_URL`: Sepolia full-history backfill endpoint (leave empty to disable Alchemy mode).
 - `ALCHEMY_MAINNET_RPC_URL`: Ethereum Mainnet full-history backfill endpoint (strictly isolated per network, no generic fallback).
+- `TRON_NILE_RPC_URL`: TRON Nile HTTP API endpoint (public keyless option: `https://nile.trongrid.io`).
+- `TRON_NILE_API_KEY` (optional): TronGrid API key sent via `TRON-PRO-API-KEY` header to avoid keyless IP rate limits.
+
+### `start_block` & Resumable Cursor Rules (EVM / TRON Shared)
+
+All chain families share the same `resolveInitialStartBlock` + `indexer_cursor` rules:
+- **`start_block: 0` (default)**: when no cursor exists in `indexer_cursor`, start from the **latest safe head** (EVM confirmation/finalized head; TRON solidified head).
+- **`start_block: > 0`**: on first run with no cursor, start at that height (the minimum non-zero `start_block` across enabled tasks on the chain).
+- **Restarts with an existing cursor**: always resume from `last_scanned_height + 1` in `indexer_cursor`; changing `start_block` later will **never** rewind an existing cursor.
+- **Filling older ranges**: use Backfill jobs (auto-deduplicated without touching `indexer_cursor`), or clear the network's `indexer_cursor` rows in test environments before restarting.
 
 ### Automatic Cross-Task Backfill Deduplication
 

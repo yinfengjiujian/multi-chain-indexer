@@ -14,7 +14,7 @@ import { formatTokenAmount, shortHash, txExplorerUrl } from '@/utils/format'
 const route = useRoute()
 const router = useRouter()
 const { signOut } = useAuth()
-const { tasks, refreshTick } = useIndexerData()
+const { status, tasks, refreshTick } = useIndexerData()
 const { copyWithToast } = useToast()
 
 const taskKey = ref(typeof route.query.task_key === 'string' ? route.query.task_key : '')
@@ -137,11 +137,11 @@ onMounted(() => {
     </div>
     <div class="field">
       <label for="address">参与地址 (from / to)</label>
-      <input id="address" v-model="address" placeholder="0x...（留空查全部）" />
+      <input id="address" v-model="address" placeholder="0x... / T...（留空查全部）" />
     </div>
     <div class="field">
       <label for="token">代币 / NFT 合约地址</label>
-      <input id="token" v-model="token" placeholder="0x...（留空查全部）" />
+      <input id="token" v-model="token" placeholder="0x... / T...（留空查全部）" />
     </div>
     <div class="field">
       <label for="limit">每页条数</label>
@@ -188,7 +188,7 @@ onMounted(() => {
             <td class="mono">{{ row.taskKey }}</td>
             <td class="mono" @click.stop>
               <span class="cell-inline">
-                <a class="ext-link" :href="txExplorerUrl(row.txHash)" target="_blank" rel="noreferrer">
+                <a class="ext-link" :href="txExplorerUrl(row.txHash, status?.network)" target="_blank" rel="noreferrer">
                   {{ shortHash(row.txHash, 8, 6) }} ↗
                 </a>
                 <button type="button" class="mini-btn" @click="copyWithToast(row.txHash, '交易哈希')">复制</button>
@@ -235,6 +235,7 @@ onMounted(() => {
 
   <TransferDetailDrawer
     :row="selectedRow"
+    :network="status?.network"
     @close="selectedRow = null"
     @filter-address="pivotAddress"
     @filter-token="pivotToken"

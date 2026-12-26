@@ -14,10 +14,15 @@ import (
 	evmfinality "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/finality"
 	evmplanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/planner"
 	evmscanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/scanner"
+	tronclient "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/tron/client"
+	tronfinality "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/tron/finality"
+	tronplanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/tron/planner"
+	tronscanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/tron/scanner"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/config"
 	coreerrors "github.com/yinfengjiujian/multi-chain-indexer/internal/core/errors"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/ports"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/backfill"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/runner"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/scheduler"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/observability/logging"
@@ -75,9 +80,9 @@ func run(ctx context.Context, stop context.CancelFunc, mode app.Mode, basePath, 
 	}
 	slog.SetDefault(logger)
 
-	// 第 2 步：筛选已启用的 EVM 链目标。
-	// Step 2: Select enabled EVM chain targets.
-	targets, err := filterEnabledEVMChains(cfg.Chains)
+	// 第 2 步：筛选已启用的多链（EVM / TRON）目标。
+	// Step 2: Select enabled chain targets (EVM / TRON).
+	targets, err := filterEnabledChains(cfg.Chains)
 	if err != nil {
 		return err
 	}
@@ -142,17 +147,17 @@ func run(ctx context.Context, stop context.CancelFunc, mode app.Mode, basePath, 
 	return ctx.Err()
 }
 
-// filterEnabledEVMChains 返回所有启用且适配类型为 evm 的链配置。
-// filterEnabledEVMChains returns all enabled EVM chain configs.
-func filterEnabledEVMChains(chains []config.ChainConfig) ([]config.ChainConfig, error) {
+// filterEnabledChains 返回所有启用且当前已实现适配器的链配置（evm / tron）。
+// filterEnabledChains returns all enabled chain configs with implemented adapters (evm / tron).
+func filterEnabledChains(chains []config.ChainConfig) ([]config.ChainConfig, error) {
 	var targets []config.ChainConfig
 	for _, ch := range chains {
-		if ch.Enabled && ch.Adapter == model.ChainTypeEVM {
+		if ch.Enabled && (ch.Adapter == model.ChainTypeEVM || ch.Adapter == model.ChainTypeTRON) {
 			targets = append(targets, ch)
 		}
 	}
 	if len(targets) == 0 {
-		return nil, errors.New("no enabled evm chain found in config")
+		return nil, errors.New("no enabled evm or tron chain found in config")
 	}
 	return targets, nil
 }
@@ -194,8 +199,8 @@ func setupChains(
 	return setup, nil
 }
 
-// setupOneChain 完成单条链的 RPC 建连、防混库、任务同步、加锁与 Worker/后台任务装配。
-// setupOneChain initializes one chain's adapter, network identity, lock, ingestor, and helper jobs.
+// setupOneChain 按适配器家族（EVM / TRON）完成单链建连、防混库校验、回填挂载、建议锁与 Worker 装配。
+// setupOneChain dispatches per-family initialization for one enabled chain and attaches shared lock/backfill/worker wiring.
 func setupOneChain(
 	ctx context.Context,
 	logger *slog.Logger,
@@ -211,6 +216,7 @@ func setupOneChain(
 	target.RPCURL = rpcURLs[0]
 	logger.Info("initializing chain worker",
 		"network", target.Key,
+		"adapter", target.Adapter,
 		"mode", mode,
 		"rpc", logging.RedactURL(target.RPCURL),
 		"rpcEndpoints", len(rpcURLs),
@@ -218,28 +224,81 @@ func setupOneChain(
 		"tasks", len(target.Tasks),
 	)
 
-	adapter, err := evmclient.DialFailover(ctx, rpcURLs, evmclient.Options{
-		Network:    target.Key,
-		RPCTimeout: target.RPCTimeout,
-		Retry: evmclient.RetryConfig{
+	var (
+		adapter      ports.ChainAdapter
+		blockScanner ports.BlockScanner
+		eventScanner ports.EventScanner
+		planner      ports.QueryPlanner
+		merger       ports.PlanMerger
+		policy       ports.FinalityPolicy
+		rpcBackfill  backfill.RPCHistoryScanner
+		providers    *backfill.HistoryProviderRegistry
+	)
+
+	switch target.Adapter {
+	case model.ChainTypeEVM:
+		evmAdapter, err := evmclient.DialFailover(ctx, rpcURLs, evmclient.Options{
+			Network:    target.Key,
+			RPCTimeout: target.RPCTimeout,
+			Retry: evmclient.RetryConfig{
+				MaxRetries: target.RPCMaxRetries,
+				BaseDelay:  200 * time.Millisecond,
+				MaxDelay:   5 * time.Second,
+			},
+		}, evmclient.FailoverOptions{
+			Cooldown: 30 * time.Second,
+			OnFailover: func(fromIdx, toIdx int, foErr error) {
+				met.AddCounter("indexer_rpc_failovers_total", 1)
+				logger.Warn("rpc endpoint failover",
+					"network", target.Key,
+					"fromEndpoint", fromIdx,
+					"toEndpoint", toIdx,
+					"err", foErr,
+				)
+			},
+		})
+		if err != nil {
+			return err
+		}
+		adapter = evmAdapter
+		sc := evmscanner.NewEVMScanner(evmAdapter, evmscanner.Options{
+			HeaderBatchSize: target.HeaderBatchSize,
+		})
+		blockScanner, eventScanner = sc, sc
+		pl := evmplanner.NewEVMPlanner()
+		planner, merger = pl, pl
+		policy = evmfinality.NewEVMFinalityPolicy(evmfinality.PolicyOptions{
+			Confirmations:    target.Confirmations,
+			UseFinalizedHead: target.UseFinalizedHead,
+			MaxReorgDepth:    target.MaxReorgDepth,
+		})
+		rpcBackfill = newEVMRPCHistoryAdapter(evmAdapter, sc)
+		providers = buildHistoryProviders(target.Key, target.RPCTimeout)
+	case model.ChainTypeTRON:
+		apiKey := resolveTRONAPIKey(target.Key)
+		tronAdapter, err := tronclient.NewClient(target.RPCURL, tronclient.Options{
+			Network:    target.Key,
+			APIKey:     apiKey,
+			RPCTimeout: target.RPCTimeout,
 			MaxRetries: target.RPCMaxRetries,
-			BaseDelay:  200 * time.Millisecond,
-			MaxDelay:   5 * time.Second,
-		},
-	}, evmclient.FailoverOptions{
-		Cooldown: 30 * time.Second,
-		OnFailover: func(fromIdx, toIdx int, foErr error) {
-			met.AddCounter("indexer_rpc_failovers_total", 1)
-			logger.Warn("rpc endpoint failover",
-				"network", target.Key,
-				"fromEndpoint", fromIdx,
-				"toEndpoint", toIdx,
-				"err", foErr,
-			)
-		},
-	})
-	if err != nil {
-		return err
+		})
+		if err != nil {
+			return err
+		}
+		adapter = tronAdapter
+		sc := tronscanner.NewTRONScanner(tronAdapter, tronscanner.Options{})
+		blockScanner, eventScanner = sc, sc
+		pl := tronplanner.NewTRONPlanner()
+		planner, merger = pl, pl
+		policy = tronfinality.NewTRONFinalityPolicy(tronfinality.PolicyOptions{
+			Confirmations:    target.Confirmations,
+			UseFinalizedHead: target.UseFinalizedHead,
+			MaxReorgDepth:    target.MaxReorgDepth,
+		})
+		rpcBackfill = newTRONRPCHistoryAdapter(tronAdapter, sc)
+		providers = buildTRONHistoryProviders(target.RPCURL, apiKey, target.RPCTimeout, tronAdapter)
+	default:
+		return errors.New("unsupported adapter: " + string(target.Adapter))
 	}
 	setup.closers = append(setup.closers, func() { _ = adapter.Close() })
 
@@ -255,6 +314,23 @@ func setupOneChain(
 		return err
 	}
 
+	// 将数据库分配的真实 chain_network.id 绑定到对应扫描器。
+	// Bind the persisted chain_network.id onto the family-specific scanner.
+	if target.Adapter == model.ChainTypeEVM {
+		sc := evmscanner.NewEVMScanner(adapter.(*evmclient.FailoverClient), evmscanner.Options{
+			ChainNetworkID:  netID,
+			HeaderBatchSize: target.HeaderBatchSize,
+		})
+		blockScanner, eventScanner = sc, sc
+		rpcBackfill = newEVMRPCHistoryAdapter(adapter.(*evmclient.FailoverClient), sc)
+	} else if target.Adapter == model.ChainTypeTRON {
+		sc := tronscanner.NewTRONScanner(adapter.(*tronclient.Client), tronscanner.Options{
+			ChainNetworkID: netID,
+		})
+		blockScanner, eventScanner = sc, sc
+		rpcBackfill = newTRONRPCHistoryAdapter(adapter.(*tronclient.Client), sc)
+	}
+
 	if setup.primaryAdapter == nil {
 		setup.primaryAdapter = adapter
 		setup.primaryNetID = netID
@@ -264,12 +340,6 @@ func setupOneChain(
 		ChainNetworkID: netID,
 		Adapter:        adapter,
 	})
-
-	sc := evmscanner.NewEVMScanner(adapter, evmscanner.Options{
-		ChainNetworkID:  netID,
-		HeaderBatchSize: target.HeaderBatchSize,
-	})
-	providers := buildHistoryProviders(target.Key, target.RPCTimeout)
 	setup.historyProviders[netID] = providers.ListNames()
 
 	// 独立挂接历史回填 Worker（由专用 backfill:<network> 建议锁保护，保证 api 与 indexer 并发时不会双抢同一任务）。
@@ -289,7 +359,7 @@ func setupOneChain(
 		}
 	}
 	if mountBackfill {
-		setup.bgJobs = append(setup.bgJobs, newBackfillJob(logger, st, netID, adapter, sc, providers))
+		setup.bgJobs = append(setup.bgJobs, newBackfillJob(logger, st, netID, rpcBackfill, providers))
 		logger.Info("backfill worker ready", "network", target.Key, "networkID", netID, "mode", mode)
 	}
 
@@ -318,14 +388,8 @@ func setupOneChain(
 		return nil
 	}
 
-	pl := evmplanner.NewEVMPlanner()
-	pol := evmfinality.NewEVMFinalityPolicy(evmfinality.PolicyOptions{
-		Confirmations:    target.Confirmations,
-		UseFinalizedHead: target.UseFinalizedHead,
-		MaxReorgDepth:    target.MaxReorgDepth,
-	})
 	startBlock := resolveInitialStartBlock(tasks)
-	ing, err := runner.NewIngestor(adapter, sc, sc, pl, pl, pol, st, tasks, runner.IngestorOptions{
+	ing, err := runner.NewIngestor(adapter, blockScanner, eventScanner, planner, merger, policy, st, tasks, runner.IngestorOptions{
 		ChainNetworkID: netID,
 		BatchSize:      target.BatchSize,
 		StartBlock:     startBlock,
@@ -358,7 +422,7 @@ func setupOneChain(
 	}
 	setup.bgJobs = append(setup.bgJobs, jobs...)
 
-	logger.Info("chain worker ready", "network", target.Key, "networkID", netID, "chainID", ident.NativeChainID, "enabledTasks", len(tasks), "initialStartBlock", startBlock)
+	logger.Info("chain worker ready", "network", target.Key, "adapter", target.Adapter, "networkID", netID, "chainID", ident.NativeChainID, "enabledTasks", len(tasks), "initialStartBlock", startBlock)
 	return nil
 }
 

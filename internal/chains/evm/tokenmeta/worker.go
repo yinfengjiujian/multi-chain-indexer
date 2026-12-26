@@ -10,6 +10,12 @@ import (
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
 )
 
+// MetaResolver 抽象单代币元数据解析契约（供 EVM eth_call 与 TRON triggerconstantcontract 共用）。
+// MetaResolver abstracts single-token metadata resolution across chain families.
+type MetaResolver interface {
+	Resolve(ctx context.Context, contractAddress string) (model.TokenMeta, error)
+}
+
 // TokenMetaStore 抽象代币元数据补全 Worker 所需的最小存储读写契约。
 // TokenMetaStore abstracts the minimal persistence operations required by the token metadata worker.
 type TokenMetaStore interface {
@@ -40,12 +46,12 @@ type WorkerOptions struct {
 	OnUpdated func(count uint64)
 }
 
-// Worker 定期扫描未补全 symbol/decimals 的 ERC-20 代币并异步调用 eth_call 回填数据库。
-// Worker periodically resolves pending ERC-20 token metadata via eth_call and persists updates.
+// Worker 定期扫描未补全 symbol/decimals 的代币并异步调用链上只读接口回填数据库。
+// Worker periodically resolves pending token metadata via chain RPC calls and persists updates.
 type Worker struct {
-	// 代币元数据 eth_call 解析器（带内存缓存）。
-	// Underlying eth_call token metadata resolver.
-	resolver *Resolver
+	// 代币元数据解析器（EVM eth_call 或 TRON triggerconstantcontract，带内存缓存）。
+	// Underlying token metadata resolver.
+	resolver MetaResolver
 	// 元数据读写存储接口（PG 或内存）。
 	// Storage backend implementing TokenMetaStore.
 	store TokenMetaStore
@@ -56,14 +62,14 @@ type Worker struct {
 	// 互斥锁，保护 cooldown 映射并发安全。
 	// Mutex guarding the cooldown map.
 	mu sync.Mutex
-	// 失败合约地址 -> 冷却截止时间映射。
+	// 合约地址 -> 冷却截止时间映射（0x 小写，Base58 保留大小写）。
 	// Per-contract cooldown expiration timestamps.
 	cooldown map[string]time.Time
 }
 
 // NewWorker 创建代币元数据后台补全 Worker（采用简单定时器 + context，不使用多余 channel）。
 // NewWorker constructs a background token metadata enrichment worker using a timer and context.
-func NewWorker(resolver *Resolver, store TokenMetaStore, opts WorkerOptions) *Worker {
+func NewWorker(resolver MetaResolver, store TokenMetaStore, opts WorkerOptions) *Worker {
 	if opts.Interval <= 0 {
 		opts.Interval = 30 * time.Second
 	}
@@ -114,7 +120,7 @@ func (w *Worker) RunOnce(ctx context.Context) (int, error) {
 		if err := ctx.Err(); err != nil {
 			return updated, err
 		}
-		key := strings.ToLower(strings.TrimSpace(addr))
+		key := normalizeCooldownKey(addr)
 		if w.inCooldown(key, now) {
 			continue
 		}
@@ -199,4 +205,14 @@ func (w *Worker) markCooldown(key string, now time.Time) {
 	w.mu.Lock()
 	w.cooldown[key] = now.Add(w.opts.FailCooldown)
 	w.mu.Unlock()
+}
+
+// normalizeCooldownKey 对 0x 地址转小写，对 Base58 地址（TRON/Solana）保留大小写敏感性。
+// normalizeCooldownKey lowercases 0x addresses while preserving Base58 casing.
+func normalizeCooldownKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		return strings.ToLower(s)
+	}
+	return s
 }

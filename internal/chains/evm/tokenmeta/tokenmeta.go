@@ -227,6 +227,18 @@ func (r *Resolver) ethCall(ctx context.Context, to, data string) (string, error)
 	return rpcResp.Result, nil
 }
 
+// DecodeABIString 兼容标准 ABI 动态 string 与历史合约返回的定长 bytes32 字符串。
+// DecodeABIString decodes both standard ABI dynamic strings and legacy fixed-width bytes32 strings.
+func DecodeABIString(rawHex string) (string, error) {
+	return decodeABIString(rawHex)
+}
+
+// DecodeABIUint8 解析 ERC-20/TRC-20 decimals() 返回的 uint8/uint256 十六进制整数。
+// DecodeABIUint8 decodes the ABI-encoded integer returned by ERC-20/TRC-20 decimals().
+func DecodeABIUint8(rawHex string) (int, error) {
+	return decodeABIUint8(rawHex)
+}
+
 // decodeABIString 兼容标准 ABI 动态 string 与历史合约返回的定长 bytes32 字符串。
 // decodeABIString decodes both standard ABI dynamic strings and legacy fixed-width bytes32 strings.
 func decodeABIString(rawHex string) (string, error) {

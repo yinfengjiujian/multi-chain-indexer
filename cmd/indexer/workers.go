@@ -6,9 +6,10 @@ import (
 	"sync"
 	"time"
 
-	evmscanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/scanner"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/tokenmeta"
+	trontokenmeta "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/tron/tokenmeta"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/config"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/backfill"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/runner"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/scope"
@@ -27,13 +28,12 @@ func newBackfillJob(
 	logger *slog.Logger,
 	st networkStore,
 	netID uint64,
-	adapter historyRPCClient,
-	scanner *evmscanner.EVMScanner,
+	rpcScanner backfill.RPCHistoryScanner,
 	providers *backfill.HistoryProviderRegistry,
 ) bgJob {
 	bfWorker := backfill.NewWorker(
 		st,
-		newEVMRPCHistoryAdapter(adapter, scanner),
+		rpcScanner,
 		providers,
 		st,
 		backfill.WorkerOptions{
@@ -48,8 +48,8 @@ func newBackfillJob(
 	}
 }
 
-// buildChainBackgroundJobs 为单条链装配 tokenmeta、AddressReloader 与 webhook 后台任务。
-// buildChainBackgroundJobs creates tokenmeta, AddressReloader, and webhook background jobs for one chain.
+// buildChainBackgroundJobs 为单条链装配 tokenmeta（仅 EVM）、AddressReloader 与 webhook 后台任务。
+// buildChainBackgroundJobs creates tokenmeta (EVM only), AddressReloader, and webhook background jobs for one chain.
 func buildChainBackgroundJobs(
 	logger *slog.Logger,
 	met *metrics.Registry,
@@ -61,21 +61,32 @@ func buildChainBackgroundJobs(
 ) ([]bgJob, error) {
 	var jobs []bgJob
 
-	// 1) 代币元数据自动补全 Worker（启动时幂等初始化 NATIVE -> ETH / 18）。
-	// 1) Token metadata enrichment worker (also seeds NATIVE -> ETH / 18 on startup).
-	tmResolver := tokenmeta.NewResolver(target.RPCURL, tokenmeta.Options{Timeout: target.RPCTimeout})
-	tmWorker := tokenmeta.NewWorker(tmResolver, st, tokenmeta.WorkerOptions{
-		ChainNetworkID: netID,
-		Interval:       30 * time.Second,
-		BatchSize:      20,
-		Logger:         logger,
-		OnUpdated: func(n uint64) {
-			met.AddCounter("indexer_tokens_enriched_total", n)
-		},
-	})
-	jobs = append(jobs, func(jobCtx context.Context) {
-		_ = tmWorker.Run(jobCtx)
-	})
+	// 1) 代币元数据自动补全 Worker（EVM 走 eth_call，TRON 走 triggerconstantcontract 补全 TRC-20 与原生 TRX）。
+	// 1) Token metadata enrichment worker (EVM eth_call or TRON triggerconstantcontract).
+	var tmResolver tokenmeta.MetaResolver
+	switch target.Adapter {
+	case model.ChainTypeEVM:
+		tmResolver = tokenmeta.NewResolver(target.RPCURL, tokenmeta.Options{Timeout: target.RPCTimeout})
+	case model.ChainTypeTRON:
+		tmResolver = trontokenmeta.NewResolver(target.RPCURL, trontokenmeta.Options{
+			APIKey:  resolveTRONAPIKey(target.Key),
+			Timeout: target.RPCTimeout,
+		})
+	}
+	if tmResolver != nil {
+		tmWorker := tokenmeta.NewWorker(tmResolver, st, tokenmeta.WorkerOptions{
+			ChainNetworkID: netID,
+			Interval:       30 * time.Second,
+			BatchSize:      20,
+			Logger:         logger,
+			OnUpdated: func(n uint64) {
+				met.AddCounter("indexer_tokens_enriched_total", n)
+			},
+		})
+		jobs = append(jobs, func(jobCtx context.Context) {
+			_ = tmWorker.Run(jobCtx)
+		})
+	}
 
 	// 仅 PostgreSQL 模式挂载基于表轮询的热加载器与持久化 Webhook 投递队列。
 	// Attach DB-backed watched address reloaders and webhook worker only when PostgreSQL is active.

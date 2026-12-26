@@ -35,4 +35,7 @@ type QueryStore interface {
 	// ListTaskOverviews 查询指定链网络下的全部任务配置与最新游标进度、Reorg 计数。
 	// ListTaskOverviews returns all tasks alongside cursor progress and reorg counts for the given network.
 	ListTaskOverviews(ctx context.Context, chainNetworkID uint64) ([]model.TaskOverview, error)
+	// ListNetworks 列出数据库中已存在的全部链网络（包含当前未开启实时采集的历史只读链）。
+	// ListNetworks lists all chain networks persisted in storage, including inactive historical networks.
+	ListNetworks(ctx context.Context) ([]model.ChainNetworkInfo, error)
 }

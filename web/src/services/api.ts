@@ -1,6 +1,7 @@
 import type {
   BackfillConfig,
   BackfillJob,
+  ChainItem,
   FailedEvent,
   IndexStatus,
   LoginResponse,
@@ -46,10 +47,35 @@ export async function fetchHealth(): Promise<boolean> {
   return res.ok
 }
 
+// 当前前端全局选中的网络键名（为空时由后端使用默认网络）。
+// Active network key appended to API requests (empty delegates to backend default).
+let activeNetwork = ''
+
+// setActiveNetwork 设置后续所有按网络查询接口自动附加的 ?network= 参数。
+// setActiveNetwork sets the global ?network= query parameter applied to API requests.
+export function setActiveNetwork(network: string): void {
+  activeNetwork = network.trim()
+}
+
+// withNetwork 为目标 API URL 自动附加当前选中的 ?network= 参数（不覆盖显式参数）。
+// withNetwork appends ?network=<activeNetwork> when set and not already present.
+function withNetwork(url: string): string {
+  if (!activeNetwork || url.includes('network=')) return url
+  return `${url}${url.includes('?') ? '&' : '?'}network=${encodeURIComponent(activeNetwork)}`
+}
+
+// fetchChains 请求全部可查看的链网络（含正在采集的链与数据库中的历史只读链）。
+// fetchChains fetches GET /api/v1/chains including both live and inactive historical networks.
+export async function fetchChains(): Promise<{ items: ChainItem[]; count: number }> {
+  const res = await authFetch('/api/v1/chains')
+  if (!res.ok) throw new Error(await parseJSONError(res, '加载链网络列表失败'))
+  return res.json()
+}
+
 // fetchStatus 请求索引器同步状态。
 // fetchStatus fetches GET /api/v1/status.
 export async function fetchStatus(): Promise<IndexStatus> {
-  const res = await authFetch('/api/v1/status')
+  const res = await authFetch(withNetwork('/api/v1/status'))
   if (!res.ok) throw new Error(`status request failed: HTTP ${res.status}`)
   return res.json()
 }
@@ -57,7 +83,7 @@ export async function fetchStatus(): Promise<IndexStatus> {
 // fetchTasks 请求任务声明、游标进度与 Reorg 计数。
 // fetchTasks fetches GET /api/v1/tasks.
 export async function fetchTasks(): Promise<TasksResponse> {
-  const res = await authFetch('/api/v1/tasks')
+  const res = await authFetch(withNetwork('/api/v1/tasks'))
   if (!res.ok) throw new Error(`tasks request failed: HTTP ${res.status}`)
   return res.json()
 }
@@ -75,7 +101,7 @@ export async function fetchTransfers(q: TransferQuery): Promise<TransfersRespons
     params.set('cursor_id', String(q.cursor.id))
   }
 
-  const res = await authFetch(`/api/v1/transfers?${params.toString()}`)
+  const res = await authFetch(withNetwork(`/api/v1/transfers?${params.toString()}`))
   if (!res.ok) {
     const body = await res.text()
     throw new Error(`transfers request failed: HTTP ${res.status} ${body}`)
@@ -93,7 +119,7 @@ async function parseJSONError(res: Response, fallback: string): Promise<string> 
 // fetchWatchedAddresses 查询监听地址列表。
 // fetchWatchedAddresses fetches GET /api/v1/watched-addresses.
 export async function fetchWatchedAddresses(): Promise<{ items: WatchedAddress[]; count: number }> {
-  const res = await authFetch('/api/v1/watched-addresses')
+  const res = await authFetch(withNetwork('/api/v1/watched-addresses'))
   if (!res.ok) throw new Error(await parseJSONError(res, '加载监听地址失败'))
   return res.json()
 }
@@ -105,7 +131,7 @@ export async function createWatchedAddress(payload: {
   label: string
   enabled: boolean
 }): Promise<WatchedAddress> {
-  const res = await authFetch('/api/v1/watched-addresses', {
+  const res = await authFetch(withNetwork('/api/v1/watched-addresses'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -120,7 +146,7 @@ export async function updateWatchedAddress(
   id: number,
   payload: { label?: string; enabled?: boolean },
 ): Promise<WatchedAddress> {
-  const res = await authFetch(`/api/v1/watched-addresses/${id}`, {
+  const res = await authFetch(withNetwork(`/api/v1/watched-addresses/${id}`), {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -132,14 +158,14 @@ export async function updateWatchedAddress(
 // deleteWatchedAddress 删除监听地址。
 // deleteWatchedAddress calls DELETE /api/v1/watched-addresses/:id.
 export async function deleteWatchedAddress(id: number): Promise<void> {
-  const res = await authFetch(`/api/v1/watched-addresses/${id}`, { method: 'DELETE' })
+  const res = await authFetch(withNetwork(`/api/v1/watched-addresses/${id}`), { method: 'DELETE' })
   if (!res.ok) throw new Error(await parseJSONError(res, '删除监听地址失败'))
 }
 
 // fetchWebhooks 查询 Webhook 回调端点列表。
 // fetchWebhooks fetches GET /api/v1/webhooks.
 export async function fetchWebhooks(): Promise<{ items: WebhookEndpoint[]; count: number }> {
-  const res = await authFetch('/api/v1/webhooks')
+  const res = await authFetch(withNetwork('/api/v1/webhooks'))
   if (!res.ok) throw new Error(await parseJSONError(res, '加载 Webhook 端点失败'))
   return res.json()
 }
@@ -153,7 +179,7 @@ export async function createWebhook(payload: {
   events: string[]
   enabled: boolean
 }): Promise<WebhookEndpoint> {
-  const res = await authFetch('/api/v1/webhooks', {
+  const res = await authFetch(withNetwork('/api/v1/webhooks'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -168,7 +194,7 @@ export async function updateWebhook(
   id: number,
   payload: { url?: string; secretEnvKey?: string; events?: string[]; enabled?: boolean },
 ): Promise<WebhookEndpoint> {
-  const res = await authFetch(`/api/v1/webhooks/${id}`, {
+  const res = await authFetch(withNetwork(`/api/v1/webhooks/${id}`), {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -180,7 +206,7 @@ export async function updateWebhook(
 // deleteWebhook 删除 Webhook 端点。
 // deleteWebhook calls DELETE /api/v1/webhooks/:id.
 export async function deleteWebhook(id: number): Promise<void> {
-  const res = await authFetch(`/api/v1/webhooks/${id}`, { method: 'DELETE' })
+  const res = await authFetch(withNetwork(`/api/v1/webhooks/${id}`), { method: 'DELETE' })
   if (!res.ok) throw new Error(await parseJSONError(res, '删除 Webhook 端点失败'))
 }
 
@@ -192,7 +218,7 @@ export async function fetchWebhookDeliveries(
 ): Promise<{ items: WebhookDelivery[]; count: number }> {
   const params = new URLSearchParams({ limit: String(limit) })
   if (status) params.set('status', status)
-  const res = await authFetch(`/api/v1/webhook-deliveries?${params.toString()}`)
+  const res = await authFetch(withNetwork(`/api/v1/webhook-deliveries?${params.toString()}`))
   if (!res.ok) throw new Error(await parseJSONError(res, '加载投递日志失败'))
   return res.json()
 }
@@ -200,7 +226,7 @@ export async function fetchWebhookDeliveries(
 // retryWebhookDelivery 重置指定投递记录为 pending 以触发重试。
 // retryWebhookDelivery calls POST /api/v1/webhook-deliveries/:id/retry.
 export async function retryWebhookDelivery(id: number): Promise<void> {
-  const res = await authFetch(`/api/v1/webhook-deliveries/${id}/retry`, { method: 'POST' })
+  const res = await authFetch(withNetwork(`/api/v1/webhook-deliveries/${id}/retry`), { method: 'POST' })
   if (!res.ok) throw new Error(await parseJSONError(res, '重试投递失败'))
 }
 
@@ -212,7 +238,7 @@ export async function fetchFailedEvents(
 ): Promise<{ items: FailedEvent[]; count: number }> {
   const params = new URLSearchParams({ limit: String(limit) })
   if (status) params.set('status', status)
-  const res = await authFetch(`/api/v1/failed-events?${params.toString()}`)
+  const res = await authFetch(withNetwork(`/api/v1/failed-events?${params.toString()}`))
   if (!res.ok) throw new Error(await parseJSONError(res, '加载死信队列失败'))
   return res.json()
 }
@@ -223,7 +249,7 @@ export async function updateFailedEventStatus(
   id: number,
   status: 'open' | 'ignored' | 'replayed',
 ): Promise<void> {
-  const res = await authFetch(`/api/v1/failed-events/${id}/status`, {
+  const res = await authFetch(withNetwork(`/api/v1/failed-events/${id}/status`), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ status }),
@@ -234,7 +260,7 @@ export async function updateFailedEventStatus(
 // fetchBackfillConfig 查询当前网络的双模式回填就绪状态（不含任何 Key）。
 // fetchBackfillConfig calls GET /api/v1/backfill-config.
 export async function fetchBackfillConfig(): Promise<BackfillConfig> {
-  const res = await authFetch('/api/v1/backfill-config')
+  const res = await authFetch(withNetwork('/api/v1/backfill-config'))
   if (!res.ok) throw new Error(await parseJSONError(res, '读取回填配置失败'))
   return res.json()
 }
@@ -242,12 +268,12 @@ export async function fetchBackfillConfig(): Promise<BackfillConfig> {
 // fetchBackfillJobs 按模式与状态查询历史回填任务列表。
 // fetchBackfillJobs calls GET /api/v1/backfill-jobs.
 export async function fetchBackfillJobs(
-  mode: 'rpc_range' | 'alchemy',
+  mode: 'rpc_range' | 'alchemy' | 'trongrid',
   status = '',
 ): Promise<{ items: BackfillJob[]; count: number }> {
   const params = new URLSearchParams({ mode, limit: '50' })
   if (status) params.set('status', status)
-  const res = await authFetch(`/api/v1/backfill-jobs?${params.toString()}`)
+  const res = await authFetch(withNetwork(`/api/v1/backfill-jobs?${params.toString()}`))
   if (!res.ok) throw new Error(await parseJSONError(res, '加载回填任务失败'))
   return res.json()
 }
@@ -255,7 +281,7 @@ export async function fetchBackfillJobs(
 // createBackfillJob 创建一条新的历史回填任务。
 // createBackfillJob calls POST /api/v1/backfill-jobs.
 export async function createBackfillJob(payload: {
-  mode: 'rpc_range' | 'alchemy'
+  mode: 'rpc_range' | 'alchemy' | 'trongrid'
   taskKey?: string
   addresses: string[]
   categories: string[]
@@ -264,7 +290,7 @@ export async function createBackfillJob(payload: {
   fromTime?: string
   toTime?: string
 }): Promise<BackfillJob> {
-  const res = await authFetch('/api/v1/backfill-jobs', {
+  const res = await authFetch(withNetwork('/api/v1/backfill-jobs'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -276,7 +302,7 @@ export async function createBackfillJob(payload: {
 // cancelBackfillJob 取消指定的待执行或运行中回填任务。
 // cancelBackfillJob calls POST /api/v1/backfill-jobs/:id/cancel.
 export async function cancelBackfillJob(id: number): Promise<void> {
-  const res = await authFetch(`/api/v1/backfill-jobs/${id}/cancel`, { method: 'POST' })
+  const res = await authFetch(withNetwork(`/api/v1/backfill-jobs/${id}/cancel`), { method: 'POST' })
   if (!res.ok) throw new Error(await parseJSONError(res, '取消回填任务失败'))
 }
 
@@ -288,7 +314,7 @@ export async function fetchSyncGaps(
 ): Promise<{ items: SyncGap[]; count: number }> {
   const params = new URLSearchParams({ limit: String(limit) })
   if (status) params.set('status', status)
-  const res = await authFetch(`/api/v1/sync-gaps?${params.toString()}`)
+  const res = await authFetch(withNetwork(`/api/v1/sync-gaps?${params.toString()}`))
   if (!res.ok) throw new Error(await parseJSONError(res, '加载同步缺口失败'))
   return res.json()
 }
@@ -302,7 +328,7 @@ export async function updateSyncGapStatus(
 ): Promise<void> {
   const body: { status: SyncGap['status']; backfillJobId?: number } = { status }
   if (backfillJobId !== undefined) body.backfillJobId = backfillJobId
-  const res = await authFetch(`/api/v1/sync-gaps/${id}/status`, {
+  const res = await authFetch(withNetwork(`/api/v1/sync-gaps/${id}/status`), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),

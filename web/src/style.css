@@ -699,3 +699,30 @@ tr.clickable {
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
   z-index: 60;
 }
+
+/* 顶部栏多链切换下拉框（匹配暗色主题） / Topbar chain switcher (dark theme) */
+.network-select {
+  min-width: 210px;
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  color-scheme: dark;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.network-select:hover,
+.network-select:focus {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--surface-hover);
+}
+
+.network-select option {
+  background: var(--surface);
+  color: var(--text);
+}

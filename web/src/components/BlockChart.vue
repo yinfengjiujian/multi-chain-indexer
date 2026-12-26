@@ -35,8 +35,8 @@ const bars = computed(() => {
     <div class="panel-head">
       <h3 class="panel-title">近期区块转账分布（基于最新 50 条采样）</h3>
       <div class="legend">
-        <span><i class="legend-dot" style="background: #38bdf8"></i>ERC-20 TOKEN</span>
-        <span><i class="legend-dot" style="background: #a78bfa"></i>ERC-721 NFT</span>
+        <span><i class="legend-dot" style="background: #38bdf8"></i>TOKEN / NATIVE</span>
+        <span><i class="legend-dot" style="background: #a78bfa"></i>NFT</span>
       </div>
     </div>
     <div v-if="bars.length === 0" class="empty">暂无统计数据</div>

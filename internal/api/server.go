@@ -22,6 +22,9 @@ type NetworkTarget struct {
 	// 数据库 chain_network.id 外键。
 	// Surrogate chain_network.id.
 	ChainNetworkID uint64
+	// 链家族类型（evm / tron / solana），在历史只读链无 Adapter 时仍可准确返回。
+	// Chain family type retained even for inactive historical networks without a live adapter.
+	ChainType string
 	// 可选链适配器（用于 /api/v1/status 查最新块高计算延迟）。
 	// Optional adapter used to fetch live chain head for lag calculation.
 	Adapter ports.ChainAdapter
@@ -223,19 +226,42 @@ func (s *Server) NewHTTPServer(addr string, readTimeout, writeTimeout time.Durat
 	}
 }
 
-// resolveNetwork 根据可选 ?network= 参数选择目标链网络；未知网络返回 ok=false。
-// resolveNetwork selects the target network from ?network=, falling back to the default entry.
+// resolveNetwork 根据可选 ?network= 参数选择目标链网络；未在运行时挂载时自动回查数据库历史链（只读无 Adapter）。
+// resolveNetwork selects the target network from ?network=, falling back to persisted historical DB networks when inactive.
 func (s *Server) resolveNetwork(r *http.Request) (NetworkTarget, bool) {
 	key := strings.TrimSpace(r.URL.Query().Get("network"))
 	if key == "" {
+		ct := ""
+		if s.adapter != nil {
+			ct = string(s.adapter.ChainType())
+		}
 		return NetworkTarget{
 			Network:        s.defaultNetworkName(),
 			ChainNetworkID: s.chainNetworkID,
+			ChainType:      ct,
 			Adapter:        s.adapter,
 		}, true
 	}
-	target, ok := s.networkByKey[key]
-	return target, ok
+	if target, ok := s.networkByKey[key]; ok {
+		if target.ChainType == "" && target.Adapter != nil {
+			target.ChainType = string(target.Adapter.ChainType())
+		}
+		return target, true
+	}
+	if s.store != nil {
+		if dbNets, err := s.store.ListNetworks(r.Context()); err == nil {
+			for _, n := range dbNets {
+				if n.Network == key {
+					return NetworkTarget{
+						Network:        n.Network,
+						ChainNetworkID: n.ID,
+						ChainType:      string(n.ChainType),
+					}, true
+				}
+			}
+		}
+	}
+	return NetworkTarget{}, false
 }
 
 // defaultNetworkName 返回默认链网络名称。
@@ -250,19 +276,24 @@ func (s *Server) defaultNetworkName() string {
 	return ""
 }
 
-// handleChains 处理 GET /api/v1/chains，列出当前 API 注册的全部链网络。
-// handleChains handles GET /api/v1/chains, returning all registered chain networks.
-func (s *Server) handleChains(w http.ResponseWriter, _ *http.Request) {
+// handleChains 处理 GET /api/v1/chains，合并返回当前运行采集的链与数据库中已有的历史只读链。
+// handleChains returns both actively mounted networks and inactive historical networks stored in DB.
+func (s *Server) handleChains(w http.ResponseWriter, r *http.Request) {
 	type chainDTO struct {
 		ChainNetworkID uint64 `json:"chainNetworkId"`
 		Network        string `json:"network"`
 		ChainType      string `json:"chainType,omitempty"`
 		IsDefault      bool   `json:"isDefault"`
+		Active         bool   `json:"active"`
 	}
 	items := make([]chainDTO, 0, len(s.networks))
+	seen := make(map[string]struct{}, len(s.networks))
 	for i, n := range s.networks {
-		ct := ""
-		if n.Adapter != nil {
+		if n.Network == "" {
+			continue
+		}
+		ct := n.ChainType
+		if ct == "" && n.Adapter != nil {
 			ct = string(n.Adapter.ChainType())
 		}
 		items = append(items, chainDTO{
@@ -270,7 +301,26 @@ func (s *Server) handleChains(w http.ResponseWriter, _ *http.Request) {
 			Network:        n.Network,
 			ChainType:      ct,
 			IsDefault:      i == 0,
+			Active:         n.Adapter != nil,
 		})
+		seen[n.Network] = struct{}{}
+	}
+	if s.store != nil {
+		if dbNets, err := s.store.ListNetworks(r.Context()); err == nil {
+			for _, n := range dbNets {
+				if _, exists := seen[n.Network]; exists {
+					continue
+				}
+				items = append(items, chainDTO{
+					ChainNetworkID: n.ID,
+					Network:        n.Network,
+					ChainType:      string(n.ChainType),
+					IsDefault:      len(items) == 0,
+					Active:         false,
+				})
+				seen[n.Network] = struct{}{}
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items)})
 }

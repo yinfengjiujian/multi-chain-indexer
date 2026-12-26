@@ -705,6 +705,34 @@ func (p *IngestPostgresStore) ListTaskOverviews(ctx context.Context, chainNetwor
 	return out, rows.Err()
 }
 
+// ListNetworks 返回 chain_network 表中登记的全部链网络，便于管理后台跨链查看历史数据。
+// ListNetworks returns all networks registered in chain_network ordered by ID.
+func (p *IngestPostgresStore) ListNetworks(ctx context.Context) ([]model.ChainNetworkInfo, error) {
+	rows, err := p.pool.Query(ctx,
+		`SELECT id, chain_type, network, native_chain_id, genesis_hash
+		 FROM chain_network
+		 ORDER BY id ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []model.ChainNetworkInfo
+	for rows.Next() {
+		var item model.ChainNetworkInfo
+		var id int64
+		var ct string
+		if err := rows.Scan(&id, &ct, &item.Network, &item.NativeChainID, &item.GenesisHash); err != nil {
+			return nil, err
+		}
+		item.ID = uint64(id)
+		item.ChainType = model.ChainType(ct)
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
 // UpdateTokenMeta 幂等更新 chain_token 表中的 symbol、name 与 decimals 元数据。
 // UpdateTokenMeta idempotently updates symbol, name, and decimals in chain_token.
 func (p *IngestPostgresStore) UpdateTokenMeta(ctx context.Context, chainNetworkID uint64, meta model.TokenMeta) error {
@@ -739,7 +767,7 @@ func (p *IngestPostgresStore) ListPendingTokens(ctx context.Context, chainNetwor
 		`SELECT contract_address
 		 FROM chain_token
 		 WHERE chain_network_id = $1
-		   AND token_type = 'ERC20'
+		   AND token_type IN ('ERC20', 'TRC20')
 		   AND symbol = ''
 		   AND decimals = 0
 		 ORDER BY id ASC

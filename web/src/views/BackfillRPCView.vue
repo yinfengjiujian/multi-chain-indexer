@@ -217,7 +217,7 @@ onMounted(() => {
         rows="3"
         class="mono"
         placeholder="0x1111...&#10;0x2222..."
-        style="width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 12px"
+        style="width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 12px; background: var(--bg); color: var(--text)"
       />
     </div>
 
@@ -263,10 +263,12 @@ onMounted(() => {
     </div>
 
     <div
-      style="margin-bottom: 12px; padding: 10px 12px; border-radius: 6px; background: #ecfdf5; border: 1px solid #10b981; color: #065f46; font-size: 12.5px; line-height: 1.55"
+      style="margin-bottom: 12px; padding: 10px 12px; border-radius: 8px; background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(52, 211, 153, 0.35); color: #a7f3d0; font-size: 12.5px; line-height: 1.55"
     >
-      <strong>✓ 已开启自动去重：</strong>入库前会自动按 <code>(tx_hash, event_index)</code> 与所有实时任务已扫数据比对，<strong>同一笔交易不会重复存储</strong>。保持 <code>backfill_rpc</code> 即可清晰追溯来源；也可一键选择对应实时任务名：
-      <span v-if="tasks.length" class="cell-inline" style="margin-top: 6px; display: inline-flex; flex-wrap: wrap; gap: 6px">
+      <div>
+        <strong>✓ 已开启自动去重：</strong>入库前会自动按 <code>(tx_hash, event_index)</code> 与所有实时任务已扫数据比对，<strong>同一笔交易不会重复存储</strong>。保持 <code>backfill_rpc</code> 即可清晰追溯来源；也可一键选择对应实时任务名：
+      </div>
+      <div v-if="tasks.length" style="margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px">
         <button type="button" class="mini-btn" @click="taskKey = 'backfill_rpc'">backfill_rpc（推荐追溯）</button>
         <button
           v-for="t in tasks"
@@ -277,7 +279,7 @@ onMounted(() => {
         >
           {{ t.taskKey }}
         </button>
-      </span>
+      </div>
     </div>
 
     <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px">

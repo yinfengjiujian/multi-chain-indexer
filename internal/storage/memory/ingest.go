@@ -500,6 +500,28 @@ func (m *IngestMemoryStore) ListTaskOverviews(_ context.Context, chainNetworkID 
 	return out, nil
 }
 
+// ListNetworks 返回内存中已注册的全部链网络（按 ID 升序）。
+// ListNetworks returns all registered in-memory chain networks ordered by ID.
+func (m *IngestMemoryStore) ListNetworks(_ context.Context) ([]model.ChainNetworkInfo, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	out := make([]model.ChainNetworkInfo, 0, len(m.networks))
+	for _, meta := range m.networks {
+		out = append(out, model.ChainNetworkInfo{
+			ID:            meta.id,
+			ChainType:     meta.identity.ChainType,
+			Network:       meta.identity.Network,
+			NativeChainID: meta.identity.NativeChainID,
+			GenesisHash:   meta.identity.GenesisHash,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
 // UpdateTokenMeta 幂等更新内存代币元信息（与 IngestPostgresStore.UpdateTokenMeta 语义对齐）。
 // UpdateTokenMeta idempotently updates in-memory token metadata, matching PostgreSQL semantics.
 func (m *IngestMemoryStore) UpdateTokenMeta(_ context.Context, chainNetworkID uint64, meta model.TokenMeta) error {
@@ -532,7 +554,7 @@ func (m *IngestMemoryStore) ListPendingTokens(_ context.Context, chainNetworkID 
 		if !strings.HasPrefix(k, prefix) {
 			continue
 		}
-		if tk.TokenType == "ERC20" && tk.Symbol == "" && tk.Decimals == 0 {
+		if (tk.TokenType == "ERC20" || tk.TokenType == "TRC20") && tk.Symbol == "" && tk.Decimals == 0 {
 			out = append(out, tk.ContractAddress)
 		}
 	}

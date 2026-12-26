@@ -75,8 +75,8 @@ func (s *Server) handleBackfillConfig(w http.ResponseWriter, r *http.Request) {
 	if providers == nil {
 		providers = []string{}
 	}
-	chainType := ""
-	if target.Adapter != nil {
+	chainType := target.ChainType
+	if chainType == "" && target.Adapter != nil {
 		chainType = string(target.Adapter.ChainType())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

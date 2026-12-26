@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/decoder"
+	trondecoder "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/tron/decoder"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/config"
 	coreerrors "github.com/yinfengjiujian/multi-chain-indexer/internal/core/errors"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
@@ -58,8 +59,8 @@ type Registries struct {
 	Decoders *registry.DecoderRegistry
 }
 
-// BuildDefaultRegistries 创建并注册内置 Scope 与 EVM 解码器。
-// BuildDefaultRegistries creates and populates the built-in Scope and EVM Decoder registries.
+// BuildDefaultRegistries 创建并注册内置 Scope 与多链（EVM / TRON）解码器。
+// BuildDefaultRegistries creates and populates the built-in Scope and multi-chain (EVM / TRON) Decoder registries.
 func BuildDefaultRegistries() (*Registries, error) {
 	scopes := registry.NewScopeRegistry()
 	if err := scope.RegisterBuiltins(scopes); err != nil {
@@ -73,6 +74,12 @@ func BuildDefaultRegistries() (*Registries, error) {
 		return nil, err
 	}
 	if err := decoders.Register(decoder.NewERC721TransferDecoder()); err != nil {
+		return nil, err
+	}
+	if err := decoders.Register(trondecoder.NewTRC20TransferDecoder()); err != nil {
+		return nil, err
+	}
+	if err := decoders.Register(trondecoder.NewTRXTransferDecoder()); err != nil {
 		return nil, err
 	}
 	return &Registries{Scopes: scopes, Decoders: decoders}, nil

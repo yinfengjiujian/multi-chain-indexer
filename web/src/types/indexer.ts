@@ -6,6 +6,16 @@ export interface LoginResponse {
   expiresAt: number
 }
 
+// ChainItem 对应后端 GET /api/v1/chains 返回的单条链网络信息。
+// ChainItem mirrors a single network row returned by GET /api/v1/chains.
+export interface ChainItem {
+  chainNetworkId: number
+  network: string
+  chainType?: string
+  isDefault: boolean
+  active: boolean
+}
+
 // IndexStatus 对应后端 GET /api/v1/status 返回结构。
 // IndexStatus mirrors the JSON response of GET /api/v1/status.
 export interface IndexStatus {
@@ -165,7 +175,7 @@ export interface BackfillConfig {
 export interface BackfillJob {
   id: number
   chainNetworkId: number
-  mode: 'rpc_range' | 'alchemy'
+  mode: 'rpc_range' | 'alchemy' | 'trongrid' | string
   taskKey: string
   addresses: string[]
   categories: string[]

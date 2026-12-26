@@ -81,5 +81,12 @@ chains:
     # Maximum backoff retry attempts for retryable RPC errors.
     rpc_max_retries: 3
     # 挂载任务列表（上线前按实际业务配置）
+    # 注意每个任务的 start_block 规则（ETH / TRON / Solana 一致）：
+    #   - 0：首次无游标时从最新安全块开始；> 0：从指定高度开始（多任务取最小非零值）
+    #   - 仅在数据库 indexer_cursor 尚无该链游标时生效！一旦已运行有游标，修改 start_block 重启不会倒退重扫
+    #   - 生产环境严禁误从 0 创世块全扫，请先核对预期起步高度
     # Attached indexing tasks (configure before enabling mainnet).
+    # Note on task start_block (same for EVM / TRON / Solana):
+    #   - 0 starts at safe head; > 0 starts at that height (min non-zero across enabled tasks)
+    #   - Applies ONLY when indexer_cursor has no cursor yet; restarts always resume from cursor+1
     tasks: []

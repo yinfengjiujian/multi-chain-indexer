@@ -376,3 +376,23 @@ type TaskOverview struct {
 	// Cumulative reorg rollback count.
 	ReorgEvents uint64 `json:"reorgEvents"`
 }
+
+// ChainNetworkInfo 描述已登记在 chain_network 表中的链网络摘要（供多链查询切换与历史只读查看）。
+// ChainNetworkInfo describes a chain network persisted in chain_network for multi-chain listing and switching.
+type ChainNetworkInfo struct {
+	// 数据库 chain_network.id 主键。
+	// Surrogate chain_network.id primary key.
+	ID uint64 `json:"chainNetworkId"`
+	// 链家族类型（evm / tron / solana）。
+	// Blockchain family type.
+	ChainType ChainType `json:"chainType"`
+	// 全局唯一网络键名（如 ethereum-sepolia / tron-nile）。
+	// Globally unique network key.
+	Network string `json:"network"`
+	// 链原生 ID 或创世短标识。
+	// Native chain ID or genesis short identifier.
+	NativeChainID string `json:"nativeChainId,omitempty"`
+	// 创世区块哈希。
+	// Genesis block hash.
+	GenesisHash string `json:"genesisHash,omitempty"`
+}

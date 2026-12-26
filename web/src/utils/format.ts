@@ -1,5 +1,15 @@
 export const ETHERSCAN_SEPOLIA_BASE = 'https://sepolia.etherscan.io'
 
+// explorerName 返回当前网络对应的区块浏览器名称。
+// explorerName returns the human-readable block explorer label for the active network.
+export function explorerName(network?: string): string {
+  const n = (network || '').toLowerCase()
+  if (n.includes('tron-nile')) return 'Nile TronScan'
+  if (n.includes('tron')) return 'TronScan'
+  if (n.includes('mainnet')) return 'Etherscan'
+  return 'Sepolia Etherscan'
+}
+
 // shortHash 将长地址或交易哈希截短展示。
 // shortHash truncates long hashes or addresses for compact table cells.
 export function shortHash(val: string, head = 8, tail = 6): string {
@@ -7,21 +17,33 @@ export function shortHash(val: string, head = 8, tail = 6): string {
   return `${val.slice(0, head)}...${val.slice(-tail)}`
 }
 
-// txExplorerUrl 返回 Sepolia Etherscan 交易详情链接。
-// txExplorerUrl builds a Sepolia Etherscan transaction link.
-export function txExplorerUrl(hash: string): string {
+// txExplorerUrl 按当前网络返回对应的区块浏览器交易详情链接（兼容 EVM 与 TRON）。
+// txExplorerUrl builds a network-aware transaction explorer URL for EVM and TRON.
+export function txExplorerUrl(hash: string, network?: string): string {
+  const n = (network || '').toLowerCase()
+  if (n.includes('tron-nile')) return `https://nile.tronscan.org/#/transaction/${hash}`
+  if (n.includes('tron')) return `https://tronscan.org/#/transaction/${hash}`
+  if (n.includes('mainnet')) return `https://etherscan.io/tx/${hash}`
   return `${ETHERSCAN_SEPOLIA_BASE}/tx/${hash}`
 }
 
-// addressExplorerUrl 返回 Sepolia Etherscan 地址详情链接。
-// addressExplorerUrl builds a Sepolia Etherscan address link.
-export function addressExplorerUrl(addr: string): string {
+// addressExplorerUrl 按当前网络返回对应的区块浏览器地址详情链接。
+// addressExplorerUrl builds a network-aware address explorer URL for EVM and TRON.
+export function addressExplorerUrl(addr: string, network?: string): string {
+  const n = (network || '').toLowerCase()
+  if (n.includes('tron-nile')) return `https://nile.tronscan.org/#/address/${addr}`
+  if (n.includes('tron')) return `https://tronscan.org/#/address/${addr}`
+  if (n.includes('mainnet')) return `https://etherscan.io/address/${addr}`
   return `${ETHERSCAN_SEPOLIA_BASE}/address/${addr}`
 }
 
-// blockExplorerUrl 返回 Sepolia Etherscan 区块详情链接。
-// blockExplorerUrl builds a Sepolia Etherscan block link.
-export function blockExplorerUrl(height: number): string {
+// blockExplorerUrl 按当前网络返回对应的区块浏览器区块详情链接。
+// blockExplorerUrl builds a network-aware block explorer URL for EVM and TRON.
+export function blockExplorerUrl(height: number, network?: string): string {
+  const n = (network || '').toLowerCase()
+  if (n.includes('tron-nile')) return `https://nile.tronscan.org/#/block/${height}`
+  if (n.includes('tron')) return `https://tronscan.org/#/block/${height}`
+  if (n.includes('mainnet')) return `https://etherscan.io/block/${height}`
   return `${ETHERSCAN_SEPOLIA_BASE}/block/${height}`
 }
 

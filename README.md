@@ -20,7 +20,9 @@
   - `internal/observability/{logging,metrics}`：`slog` text/json + URL 脱敏、零依赖 Prometheus 文本格式 `/metrics`（含 `indexer_rpc_failovers_total`、`indexer_sync_gaps_total`）。
   - `internal/api`：纯标准库 `net/http` 提供 `/healthz`、`/metrics`、HMAC-SHA256 登录鉴权（`/api/v1/auth/*`）、查询接口（`/api/v1/{chains,status,tasks,transfers}`）、管理 CRUD（`/api/v1/{watched-addresses,webhooks,webhook-deliveries,failed-events}`）、双模式回填接口（`/api/v1/{backfill-config,backfill-jobs}`）以及同步缺口接口（`/api/v1/sync-gaps`）。
   - `web/`：模块化 **Vue 3 + `vue-router` + TypeScript + `viem`** 管理后台（共 9 个视图：登录、概览、转账流水、任务与游标、监听地址、**补历史 (RPC)**、**补历史 (Alchemy)**、Webhook 管理、死信队列、钱包演示）。
-- **待扩展模块（占位骨架）**：`internal/engine/finality`、`api/{handler,router}`、`chains/{tron,solana}`（Phase 2/3）。
+- **待扩展模块（占位骨架）**：`internal/engine/finality`、`api/{handler,router}`、`chains/solana`（Phase 3）。
+- **Phase 2（TRON Nile 异构链适配器）已实现并通过实链只读验收**：
+  - `internal/chains/tron/{address,client,finality,decoder,planner,scanner,trongrid}`：纯标准库 Base58Check 编解码（严格保留大小写）、全节点 HTTP JSON-API 客户端（创世防混库 `0xcd8690dc`、`/walletsolidity/getnowblock` 固化高度、可选 `TRON-PRO-API-KEY`）、`tron/trc20_transfer@v1` 与 `tron/native_transfer@v1` 解码器、失败交易过滤与 `trongrid` 历史回填插件（自动补齐 TRC-20 缺失的区块高度）。
 
 ---
 
@@ -56,7 +58,7 @@ multi-chain-indexer/
 │   │   └── backfill/            # 双模式历史回填 Worker（rpc_range + alchemy，不改主游标）
 │   ├── chains/
 │   │   ├── evm/{client,planner,scanner,decoder,mapper,finality,tokenmeta,blocktime,alchemy}/
-│   │   ├── tron/                # [预留] Phase 2
+│   │   ├── tron/                # address / client / finality / decoder / planner / scanner / trongrid
 │   │   └── solana/              # [预留] Phase 3
 │   ├── storage/{postgres,memory}/
 │   ├── api/                     # server.go + auth.go + admin.go + backfill.go + middleware/
@@ -121,10 +123,20 @@ docker compose config -q
 | `GET /api/v1/backfill-config`、`GET/POST /api/v1/backfill-jobs`、`POST /api/v1/backfill-jobs/{id}/cancel` | 双模式历史回填（`rpc_range` 高度/时间区间、`alchemy` 创世至今）管理与状态查询 |
 | `GET /api/v1/sync-gaps`、`POST /api/v1/sync-gaps/{id}/status` | 同步缺口（`4444` 裁剪历史区间）查询与 `open`/`backfilling`/`resolved`/`ignored` 状态更新 |
 
-### 可选环境变量（Alchemy 历史回填）
+### 可选环境变量（历史回填与 TRON Nile）
 
 - `ALCHEMY_SEPOLIA_RPC_URL`：仅用于 Sepolia 测试网全历史回填（留空则仅禁用 Alchemy 页面提交）。
 - `ALCHEMY_MAINNET_RPC_URL`：仅用于 Ethereum 主网全历史回填（与测试网严格隔离，无跨网兜底）。
+- `TRON_NILE_RPC_URL`：TRON Nile 测试网 HTTP API 地址（公开免 Key 可填 `https://nile.trongrid.io`）。
+- `TRON_NILE_API_KEY`（可选）：TronGrid API Key，配置后自动附加 `TRON-PRO-API-KEY` 请求头避免触发免费 IP 限流。
+
+### 起始区块 `start_block` 与断点续扫规则（ETH / TRON 通用）
+
+所有链家族共用同一套 `resolveInitialStartBlock` + `indexer_cursor` 游标逻辑：
+- **`start_block: 0`（默认）**：数据库 `indexer_cursor` 尚无该链游标时，从**最新安全块**开始采集（EVM 为确认缓冲/finalized 头，TRON 为 solidified 固化块）。
+- **`start_block: > 0`**：首次无游标时从指定高度开始（同一条链开启多个任务时，取所有启用任务中**最小的非零 `start_block`**）。
+- **已有游标后重启**：**永远优先从数据库 `indexer_cursor` 记录的 `last_scanned_height + 1` 继续追到最新安全块**，不会因为修改 `start_block` 而倒退重扫。
+- **想补老区间怎么办**：不要动主游标，直接使用管理后台「补历史 (RPC / Alchemy)」回填（会自动去重合并）；测试库若确实想彻底重扫，需先清空对应链在 `indexer_cursor` 中的记录后再重启。
 
 ### 补历史自动去重说明
 

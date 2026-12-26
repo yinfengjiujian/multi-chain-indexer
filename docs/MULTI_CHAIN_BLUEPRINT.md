@@ -631,7 +631,7 @@ flowchart TD
 | **Stage 2：链安全护栏与 RPC 抗压（原 Phase 2 + 3）** | ✅ 已完成：`chain_id` 防混库强校验、`MAX_REORG_DEPTH` 熔断、`use_finalized_head`、`BatchCallContext` 批量拉头、退避重试 + `FilterLogs` 二分拆批、Keyset 游标分页、JSON 日志 + `/metrics`、HTTP 请求日志中间件、真实 PG 集成测试与 CI Service | `go test -race` + PG 集成 + CI 全绿 |
 | **Stage 3：多链骨架重构（对应 M0 + M1）** | ✅ 已完成：`configs/{config,test,production}.yaml` 与 Fail-Fast 校验、`core/{model,ports,errors}` 零 SDK 依赖、静态 `Chain`/`Scope`/`Decoder` 注册表、嵌入式 `migrations/001_init_core.sql`（7 张核心表，纯中文表/字段注释） | 已通过 Docker + 真实 Sepolia 验收 |
 | **Stage 4：EVM 升级为多任务平台闭环（对应 M2 + M3 升级版）** | ✅ **EVM / ETH 闭环全部验收通过**：Sepolia `erc20_transfer@v1` + `erc721_transfer@v1` 双任务实测（37 块 / 9,795 ERC-20 + 51 ERC-721）、原生 ETH 按需扫描（Sepolia 实时块 `12409413` 命中 9 笔）、ERC-20 元信息自动补全（Sepolia PG 已回填 `NATIVE=ETH/18` + 10 个真实代币）、后台 Worker（`tokenmeta` + `AddressReloader` + `webhook` + `backfill`）已接入 `cmd/indexer/` 优雅停机、**Ethereum Mainnet（`chain_id=1`）只读短窗口验收通过** | 同一网络多任务共用 1 次采集、游标独立，Sepolia 与 Mainnet 均通过实链验收 |
-| **Stage 5：TRON 适配（对应 M4）** | ⏳ 待开发：`internal/chains/tron/`（Nile 测试网 → Mainnet）；TRC-20 解析；Base58 大小写保留；扩展表 | Nile 数据准确入库、可重启恢复，公共 API 查询行为与 EVM 一致 |
+| **Stage 5：TRON 适配（对应 M4）** | ✅ **Nile 适配器实现并通过实链只读验收**：`internal/chains/tron/{address,client,finality,decoder,planner,scanner,trongrid}`、Base58 大小写保留、TRC-20 与原生 TRX 解码、`0xcd8690dc` 创世防混库、固化块与 `trongrid` 历史回填插件；待补：Nile 长时间入库与前端动态切换体验 | Nile 连续 3 块实测通过（28 笔真实 TRX 转账解码），引擎与数据库零修改 |
 | **Stage 6：Solana 适配（对应 M5）** | ⏳ 待开发：`internal/chains/solana/`（Devnet → Mainnet）；Slot/Block/Tx/Meta 与 outer/inner instructions；SPL Token 解析；`confirmed`/`finalized` 策略 | 能解析已知测试交易，保留完整 Solana 原生结构，不伪装成 EVM Logs |
 | **Stage 7：平台化与业务能力（对应 M6）** | 🚧 核心平台能力基本齐全：✅ `--mode=all|indexer|api`、✅ `AcquireAdvisoryLock`、✅ `erc721_transfer@v1` + `native_transfer@v1`、✅ `002_platform_tables.sql` + `003_backfill_jobs.sql`、✅ `tokenmeta.Worker` / `AddressReloader` / `webhook.Worker` / `backfill.Worker`（RPC 高度或时间区间 + Alchemy 全历史双模式）、✅ HMAC 登录鉴权 + `ports.AdminStore` 可视化 CRUD（监听地址 / Webhook / 死信队列 / 双模式补历史共 9 个 Vue 视图）；⏳ 待补：命中监听地址自动入队 `webhook_delivery`、RPC 多节点主备与限流、ERC-1155 | 可视化管理监听地址、Webhook、死信与历史回填；老地址可独立补全创世至今流水 |
 | **后续按需扩展（E1～E8）** | BSC/Polygon/Base 等更多 EVM 网络、ETH 原生转账完善、DEX（Uniswap）Decoder、Bitcoin（UTXO 独立适配器）、自定义 ABI 事件规则、支付风控等 | 每项独立评审、迁移、单测、测试网验证后再上线 |
@@ -658,7 +658,16 @@ flowchart TD
 - [x] **Step 13e**：新增双模式独立历史回填（`003_backfill_jobs.sql`、`internal/chains/evm/blocktime`、`internal/chains/evm/alchemy`、`internal/engine/backfill` Worker、API `/api/v1/backfill-*` 及独立页面 `/backfill/rpc`、`/backfill/alchemy`）
 - [x] **Step 13f**：回填升级为**多链插件化 + 跨任务自动去重**：新增 `HistoryProvider` / `HistoryProviderRegistry`（`provider.go`，预留 TRON `trongrid` / Solana `helius`）、Alchemy `canonicalEventIndex` 归一化（`"tx"` / 真实 `logIndex`）、`SaveBackfillBatch` 跨 `task_key` 自动查重（规范事件按 `(net, tx, event_index)`、`alc:` 按业务五元组兜底）、严格区分 `ALCHEMY_SEPOLIA_RPC_URL` / `ALCHEMY_MAINNET_RPC_URL`，前端按 `chainType` 动态切换资产选项
 - [x] **Step 13g**：生产容错、全局防重与运维脚本加固：新增 `ErrHistoryPruned`（EIP-4444 `4444` 明确诊断与延长重试间隔）、`FailoverClient` 主备多 RPC 故障切换（`rpc_urls` 遇限流/超时/`4444`/`-32701` 自动切归档备节点）、`sync_gap` 表与双策略（`004_sync_gaps.sql`，`halt` / `skip_and_record` 相邻合并及 `/api/v1/sync-gaps` 接口）、修复 `bootstrap.go` 漏传 `StartBlock`、支持 `--mode=api` 挂载独立回填 Worker（专用 `backfill:<network>` 建议锁防与 `indexer` 双抢）、新增全局硬唯一索引 `005_transfer_global_unique.sql`（`uidx_chain_transfer_canonical_event`）与双向 `alc:` 五元组防重（实测 Sepolia 追块 410 块零缺口、跨地址回填零重复）、新增 `scripts/start-test.sh` / `scripts/start-prod.sh`
-- [ ] **Step 14**：进入 Stage 5（TRON Nile 测试网适配）
+- [x] **Step 14**：完成 Stage 5（TRON Nile 适配器 `internal/chains/tron/`：Base58Check 编解码、全节点 HTTP 客户端、固化高度、TRC-20 / 原生 TRX 解码、失败交易过滤与 `trongrid` 历史回填插件，通过单测与 Nile 实链只读验收）
+
+### 常用配置规则速查：`start_block` 与断点续扫（ETH / TRON 通用）
+
+| 场景 | 行为说明 |
+|---|---|
+| 首次启动 + `start_block: 0` | 数据库 `indexer_cursor` 尚无该链游标时，从**最新安全块**开始采集（EVM 为确认缓冲/finalized 头；TRON 为 `/walletsolidity/getnowblock` 固化块） |
+| 首次启动 + `start_block: > 0` | 从指定高度开始；同链开启多个任务时取启用任务中**最小的非零 `start_block`** |
+| 停止几天后重启（已有游标） | 忽略 `start_block`，永远从数据库 `indexer_cursor` 记录的 **`last_scanned_height + 1`** 接着追到最新安全块（防误重置游标） |
+| 已跑过但想补以前某段老块 | 不要改主游标，使用管理后台「补历史」独立回填（自动去重）；测试库想彻底重扫需先清空对应链的 `indexer_cursor` |
 
 ---
 

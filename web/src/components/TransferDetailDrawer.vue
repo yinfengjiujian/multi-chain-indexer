@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { useToast } from '@/composables/useToast'
 import type { TransferItem } from '@/types/indexer'
-import { blockExplorerUrl, formatTokenAmount, txExplorerUrl } from '@/utils/format'
+import { blockExplorerUrl, explorerName, formatTokenAmount, txExplorerUrl } from '@/utils/format'
 import StatusBadge from './StatusBadge.vue'
 
 defineProps<{
   row: TransferItem | null
+  network?: string
 }>()
 
 const emit = defineEmits<{
@@ -41,7 +42,7 @@ const { copyWithToast } = useToast()
       <div class="drawer-row">
         <span class="drawer-label">区块高度 / 日志序号</span>
         <span class="drawer-val mono">
-          <a class="ext-link" :href="blockExplorerUrl(row.blockHeight)" target="_blank" rel="noreferrer">
+          <a class="ext-link" :href="blockExplorerUrl(row.blockHeight, network)" target="_blank" rel="noreferrer">
             {{ row.blockHeight }} ↗
           </a>
           · eventIndex={{ row.eventIndex }}
@@ -53,8 +54,8 @@ const { copyWithToast } = useToast()
         <span class="drawer-val mono">{{ row.txHash }}</span>
         <span class="cell-inline" style="margin-top: 4px">
           <button class="mini-btn" @click="copyWithToast(row.txHash, '交易哈希')">复制哈希</button>
-          <a class="ext-link" style="font-size: 12px" :href="txExplorerUrl(row.txHash)" target="_blank" rel="noreferrer">
-            在 Sepolia Etherscan 打开 ↗
+          <a class="ext-link" style="font-size: 12px" :href="txExplorerUrl(row.txHash, network)" target="_blank" rel="noreferrer">
+            在 {{ explorerName(network) }} 打开 ↗
           </a>
         </span>
       </div>

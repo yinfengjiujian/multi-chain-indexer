@@ -49,7 +49,7 @@ chains:
     adapter: evm
     # 是否启用本条链的采集与校验
     # Whether this chain network is enabled.
-    enabled: true
+    enabled: false
     # 节点 RPC 地址占位符（从环境变量注入，避免泄露 API Key）
     # RPC endpoint placeholder injected from environment variables.
     rpc_url: ${SEPOLIA_RPC_URL}
@@ -105,8 +105,14 @@ chains:
         # 过滤规则参数（full 无需参数）
         # Scope filter parameters (empty for full scan).
         scope_params: {}
-        # 首次无游标时的起始高度（0 表示直接从最新安全头开始追）
-        # Initial start height when no cursor exists (0 starts from the latest safe head).
+        # 首次无游标时的起始区块高度（ETH/TRON/Solana 规则一致）：
+        #   - 0：从当前最新安全块开始（不扫历史）；> 0：从指定高度开始（多任务取最小非零值）
+        #   - 重要：仅在数据库 indexer_cursor 尚无该链游标时生效！一旦已跑过有游标，修改此值重启不会倒退重扫
+        #   - 若已跑过只想补老区间，请用后台「补历史」；测试库若想彻底重扫，需先清空对应链的 indexer_cursor
+        # Initial start height (same rule for EVM/TRON/Solana):
+        #   - 0 starts from safe head; > 0 starts from that height (min non-zero across enabled tasks)
+        #   - Applies ONLY when indexer_cursor has no cursor yet; changing it later will NOT rewind an existing cursor
+        #   - Use Backfill to fill older ranges without touching the cursor, or clear indexer_cursor in test to rescan
         start_block: 0
         # 是否启用该任务
         # Whether this task is enabled.
@@ -181,21 +187,74 @@ chains:
         # Disabled by default; enable after populating contract addresses.
         enabled: false
 
-  # Phase 2 预留：波场 TRON Nile 测试网
-  # Phase 2 reserved: TRON Nile testnet.
+  # Stage 5：波场 TRON Nile 测试网（设置 TRON_NILE_RPC_URL=https://nile.trongrid.io 并将 enabled 改为 true 即可启用）
+  # Stage 5: TRON Nile testnet (set TRON_NILE_RPC_URL=https://nile.trongrid.io and enabled: true to run).
   - key: tron-nile
     # TRON 适配器家族
     # TRON adapter family.
     adapter: tron
-    # 暂未启用
-    # Disabled until Phase 2 implementation.
-    enabled: false
-    # TRON Nile RPC 占位符
-    # TRON Nile RPC endpoint placeholder.
+    # 默认关闭，避免未配置 TRON_NILE_RPC_URL 时阻断仅跑 Sepolia 的环境
+    # Disabled by default so Sepolia-only setups do not fail without TRON_NILE_RPC_URL.
+    enabled: true
+    # TRON Nile HTTP API 占位符（如 https://nile.trongrid.io）
+    # TRON Nile HTTP API placeholder (e.g., https://nile.trongrid.io).
     rpc_url: ${TRON_NILE_RPC_URL}
-    # 挂载任务列表（预留空）
-    # Attached task list (reserved empty).
-    tasks: []
+    # Nile 创世块 blockID 末 8 位（用于启动防混库校验）
+    # Last 8 hex chars of TRON Nile genesis blockID for startup mismatch protection.
+    expected_chain_id: "0xcd8690dc"
+    # 确认数缓冲（波场约 3 秒一块，use_finalized_head=true 时改为追 solidified 固化块）
+    # Confirmation lag (~3s per TRON block; ignored when use_finalized_head=true).
+    confirmations: 10
+    # 是否追波场原生固化高度（/walletsolidity/getnowblock）
+    # Whether to follow TRON's native solidified head.
+    use_finalized_head: true
+    # 最大自动分叉回滚深度
+    # Maximum automatic reorg rollback depth.
+    max_reorg_depth: 64
+    # 单轮最多同步区块数
+    # Maximum blocks processed per sync cycle.
+    batch_size: 5
+    # 占位兼容字段（校验要求 > 0）
+    # Compatibility placeholder (must be > 0).
+    header_batch_size: 5
+    # 追平后轮询间隔
+    # Poll interval after catching up.
+    poll_interval: 12s
+    # 单次 HTTP 请求超时
+    # Per-request HTTP timeout.
+    rpc_timeout: 15s
+    # 可重试错误最大重试次数
+    # Max retries for transient HTTP errors.
+    rpc_max_retries: 3
+    # 挂载任务列表
+    # Attached task list.
+    tasks:
+      # 全量 TRC-20 代币转账任务（Base58 大小写保留）
+      # Full TRC-20 transfer task (preserves Base58 case sensitivity).
+      - task_key: nile_trc20_all
+        decoder: trc20_transfer
+        decoder_version: v1
+        scope: full
+        scope_params: {}
+        # 首次无游标时的起始区块高度（ETH/TRON 规则一致）：
+        #   - 0：从最新固化安全块开始；> 0：从指定高度开始（同链多任务取最小非零值）
+        #   - 重要：仅在 indexer_cursor 尚无该链游标时生效！重启优先从数据库游标+1续追，修改此值不会倒退
+        # Initial start height (same rule for EVM and TRON):
+        #   - 0 starts from the latest solidified safe head; > 0 uses min non-zero across enabled tasks
+        #   - Applies ONLY on first run without an existing indexer_cursor row; restarts always resume from cursor+1
+        start_block: 0
+        enabled: true
+      # 全量原生 TRX 转账任务
+      # Full native TRX transfer task.
+      - task_key: nile_native_trx
+        decoder: native_transfer
+        decoder_version: v1
+        scope: full
+        scope_params: {}
+        # 首次无游标时的起始区块高度（同上：仅首次无游标时生效，0 表示从最新固化安全块开始）
+        # Initial start height (first run with no cursor only; 0 starts from the latest solidified safe head).
+        start_block: 0
+        enabled: true
 
   # Phase 3 预留：Solana Devnet 测试网
   # Phase 3 reserved: Solana Devnet testnet.
