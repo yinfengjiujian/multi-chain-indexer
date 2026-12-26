@@ -13,14 +13,14 @@ An extensible **multi-chain indexing platform in Go** using **`go-ethereum` and 
 - **Phase 1 (EVM Sepolia Vertical Slice) complete — all legacy V1 code removed**:
   - `internal/config/yaml.go`: Layered YAML loading (`configs/config.yaml` → `configs/{test|production}.yaml`), `${ENV_VAR}` expansion, and fail-fast validation.
   - `internal/core/{model,ports,errors}`: Chain-agnostic models, `IngestStore` / `QueryStore` / `ChainAdapter` / `Scope` / `Decoder` contracts, and 6 sentinel errors.
-  - `internal/engine/{registry,scope,runner,scheduler}`: Static registries, 4 built-in scopes (`full`/`contract`/`address`/`composite` + incremental `AddressScope` reloader in `reload.go`), single-fetch multi-task fan-out `Ingestor`, `ErrReorgTooDeep` guard, and concurrent fault-isolated multi-chain `Scheduler` (tested).
-  - `internal/chains/evm/{client,planner,scanner,decoder,mapper,finality,tokenmeta}`: Error classification & backoff retries, batched headers, on-demand native ETH scanning (`BatchNativeTxEvents`), range bisection, `erc20_transfer@v1` / `erc721_transfer@v1` / `native_transfer@v1` decoders, query plan merging (preserving contract filters alongside native-only plans), `finalized` head support, reorg depth guard, and zero-extra-dependency ERC-20 metadata resolver + enrichment worker (`tokenmeta`).
-  - `internal/storage/{postgres,memory}` + `migrations/{001_init_core,002_platform_tables}.sql`: 7 core multi-chain tables + 4 platform extension tables (`watched_address`, `webhook_endpoint`, `webhook_delivery`, `failed_events`; Chinese DB comments, `ON DELETE CASCADE`, `NUMERIC(78,0)`, keyset composite indexes, advisory lock, `EnsureNetwork` mismatch guard, `SyncTasks`, and platform persistence helpers).
-  - `internal/webhook/`: HMAC-SHA256 signing (`X-Indexer-Signature`), exponential backoff dispatcher, and DB-backed retry worker wired into `main.go` graceful shutdown.
+  - `internal/engine/{registry,scope,runner,scheduler,backfill}`: Static registries, 4 built-in scopes (`full`/`contract`/`address`/`composite` + incremental `AddressScope` reloader), single-fetch multi-task fan-out `Ingestor`, `ErrReorgTooDeep` guard, concurrent fault-isolated multi-chain `Scheduler`, and dual-mode historical `backfill.Worker` (`rpc_range` + `alchemy`, never mutating `indexer_cursor`).
+  - `internal/chains/evm/{client,planner,scanner,decoder,mapper,finality,tokenmeta,blocktime,alchemy}`: Error classification & backoff retries, batched headers, on-demand native ETH scanning, range bisection, `erc20_transfer@v1` / `erc721_transfer@v1` / `native_transfer@v1` decoders, query plan merging, `finalized` head support, reorg depth guard, ERC-20 metadata resolver + enrichment worker (`tokenmeta`), binary-search timestamp-to-block resolver (`blocktime`), and rate-limited Alchemy history client (`alchemy`).
+  - `internal/storage/{postgres,memory}` + `migrations/{001_init_core,002_platform_tables,003_backfill_jobs}.sql`: 7 core tables + 4 platform tables + `backfill_job` table (Chinese DB comments, `ON DELETE CASCADE`, `NUMERIC(78,0)`, keyset indexes, advisory lock, `EnsureNetwork`, `SyncTasks`, `AdminStore`, and `BackfillStore`).
+  - `internal/webhook/`: HMAC-SHA256 signing (`X-Indexer-Signature`), exponential backoff dispatcher, and DB-backed retry worker wired into graceful shutdown.
   - `internal/observability/{logging,metrics}`: `slog` text/json logger with URL redaction and zero-dependency Prometheus `/metrics`.
-  - `internal/api`: Stdlib `net/http` server exposing `/healthz`, `/metrics`, HMAC-SHA256 login (`/api/v1/auth/login`, `/api/v1/auth/me`), and protected `/api/v1/chains`, `/api/v1/status`, `/api/v1/tasks`, `/api/v1/transfers` (keyset pagination with optional `tokenSymbol`/`tokenDecimals`).
-  - `web/`: Modular **Vue 3 + `vue-router` + TypeScript + `viem`** admin console (`types`/`utils`/`services`/`composables`/`router`/`layouts`/`components`/`views`; standalone `/login`, sidebar with 4 views, block chart, detail drawer, keyset paging, precision-safe `BigInt` amount formatting, and MetaMask test tx).
-- **Scaffolded for Later Phases**: `internal/engine/{finality,backfill}`, `api/{handler,router}`, and `chains/{tron,solana}` (Phase 2/3).
+  - `internal/api`: Stdlib `net/http` server exposing `/healthz`, `/metrics`, HMAC-SHA256 login (`/api/v1/auth/*`), query endpoints (`/api/v1/{chains,status,tasks,transfers}`), admin CRUD (`/api/v1/{watched-addresses,webhooks,webhook-deliveries,failed-events}`), and dual-mode backfill routes (`/api/v1/{backfill-config,backfill-jobs}`).
+  - `web/`: Modular **Vue 3 + `vue-router` + TypeScript + `viem`** admin console (9 views: login, overview, transfers, tasks, watched addresses, **RPC backfill**, **Alchemy backfill**, webhooks, DLQ, and MetaMask wallet demo).
+- **Scaffolded for Later Phases**: `internal/engine/finality`, `api/{handler,router}`, and `chains/{tron,solana}` (Phase 2/3).
 
 ---
 
@@ -41,7 +41,7 @@ flowchart LR
 
 ```text
 multi-chain-indexer/
-├── cmd/indexer/                 # Entrypoint (--mode=all|indexer|api --config=configs/test.yaml)
+├── cmd/indexer/                 # Split entrypoint: main.go / bootstrap.go / workers.go / adapters.go / backfill_adapter.go
 ├── configs/                     # config.yaml / test.yaml / production.yaml
 ├── internal/
 │   ├── app/                     # Mode parsing, registry wiring, identity check & task binding
@@ -49,20 +49,20 @@ multi-chain-indexer/
 │   ├── core/{model,ports,errors}/
 │   ├── engine/
 │   │   ├── registry/            # Static Chain / Scope / Decoder registries
-│   │   ├── scope/               # full / contract / address / composite
+│   │   ├── scope/               # full / contract / address / composite + AddressReloader
 │   │   ├── runner/              # Single-fetch multi-task fan-out Ingestor
 │   │   ├── finality/            # [scaffold]
 │   │   ├── scheduler/           # Multi-chain concurrent worker scheduler with error isolation (tested)
-│   │   └── backfill/            # [scaffold]
+│   │   └── backfill/            # Dual-mode historical backfill worker (rpc_range + alchemy)
 │   ├── chains/
-│   │   ├── evm/{client,planner,scanner,decoder,mapper,finality,tokenmeta}/
+│   │   ├── evm/{client,planner,scanner,decoder,mapper,finality,tokenmeta,blocktime,alchemy}/
 │   │   ├── tron/                # [reserved] Phase 2
 │   │   └── solana/              # [reserved] Phase 3
 │   ├── storage/{postgres,memory}/
-│   ├── api/                     # server.go (/healthz /metrics /api/v1/*) + auth.go + middleware/
-│   ├── webhook/                 # HMAC-SHA256 signed webhook dispatcher with backoff retries
+│   ├── api/                     # server.go + auth.go + admin.go + backfill.go + middleware/
+│   ├── webhook/                 # HMAC-SHA256 signed webhook dispatcher & DB-backed worker
 │   └── observability/{logging,metrics}/
-├── migrations/                  # 001_init_core.sql + 002_platform_tables.sql + embed.go
+├── migrations/                  # 001_init_core.sql + 002_platform_tables.sql + 003_backfill_jobs.sql + embed.go
 ├── web/                         # Modular Vue 3 + vue-router + TypeScript + viem admin console
 ├── deployments/                 # [scaffold] test / production
 ├── tests/                       # integration/ (real PG tests) & fixtures/
@@ -113,6 +113,16 @@ docker compose config -q
 | `GET /api/v1/status?network=` | Network cursor tip, chain head & lag |
 | `GET /api/v1/tasks?network=` | Task declarations, per-task cursor heights & reorg counts |
 | `GET /api/v1/transfers?network=&task_key=&token=&address=&limit=&cursor_block=&cursor_id=` | Keyset-paginated decoded transfer history |
+| `GET/POST /api/v1/watched-addresses`, `PATCH/DELETE /api/v1/watched-addresses/{id}` | Manage watched addresses (hot-reloaded by `AddressReloader`) |
+| `GET/POST /api/v1/webhooks`, `PATCH/DELETE /api/v1/webhooks/{id}` | Manage webhook endpoints (stores `secretEnvKey` only) |
+| `GET /api/v1/webhook-deliveries`, `POST /api/v1/webhook-deliveries/{id}/retry` | Inspect delivery audit log and retry failed rows |
+| `GET /api/v1/failed-events`, `POST /api/v1/failed-events/{id}/status` | Inspect DLQ rows and update status (`open`/`ignored`/`replayed`) |
+| `GET /api/v1/backfill-config`, `GET/POST /api/v1/backfill-jobs`, `POST /api/v1/backfill-jobs/{id}/cancel` | Manage dual-mode backfill jobs (`rpc_range` and `alchemy`) |
+
+### Optional Environment Variables (Alchemy Backfill)
+
+- `ALCHEMY_SEPOLIA_RPC_URL`: Sepolia full-history backfill endpoint (leave empty to disable Alchemy mode).
+- `ALCHEMY_MAINNET_RPC_URL`: Ethereum Mainnet full-history backfill endpoint (strictly isolated per network, no generic fallback).
 
 ---
 
