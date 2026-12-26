@@ -400,4 +400,53 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 	if err != nil || len(resolvedGaps) != 1 || resolvedGaps[0].BackfillJobID == nil || *resolvedGaps[0].BackfillJobID != bfJob.ID {
 		t.Fatalf("unexpected resolved gaps: %+v err=%v", resolvedGaps, err)
 	}
+
+	// 12. 验证全局防重：先回填 alc: 后实时扫（不同 task_key + 规范序号）仍跳过，且数据库硬唯一索引兜底拦截并发双写。
+	// 12. Verify global bidirectional dedup (backfill->live) and DB-level unique index enforcement across task keys.
+	if err := st.SaveBackfillBatch(ctx, netID, blocks[:1], []model.TaskCommit{{
+		TaskKey: "it_bf_first",
+		Records: []model.DecodedRecord{{
+			Kind: "alchemy_erc20",
+			Transfer: &model.DecodedTransfer{
+				ChainNetworkID: netID, BlockHeight: 100, TxHash: "0xtx_rev", EventIndex: "alc:legacy:0",
+				TokenAddress: "0xtok1", FromAddress: "0xa", ToAddress: "0xb", Amount: big.NewInt(77),
+				TransferType: model.TransferTypeToken, DecoderName: "alchemy_erc20", DecoderVersion: "v1",
+			},
+		}},
+	}}); err != nil {
+		t.Fatalf("reverse backfill failed: %v", err)
+	}
+	if err := st.SaveIngestBatch(ctx, netID, blocks[:1], []model.TaskCommit{{
+		TaskKey: "it_erc20", LastBlock: 100, LastHash: "0xh100",
+		Records: []model.DecodedRecord{{
+			Kind: "erc20_transfer",
+			Transfer: &model.DecodedTransfer{
+				ChainNetworkID: netID, BlockHeight: 100, TxHash: "0xtx_rev", EventIndex: "0",
+				TokenAddress: "0xtok1", FromAddress: "0xa", ToAddress: "0xb", Amount: big.NewInt(77),
+				TransferType: model.TransferTypeToken, DecoderName: "erc20_transfer", DecoderVersion: "v1",
+			},
+		}},
+	}}); err != nil {
+		t.Fatalf("reverse live ingest failed: %v", err)
+	}
+	var revCount int
+	if err := cleanupPool.QueryRow(ctx, `SELECT COUNT(*) FROM chain_transfer WHERE chain_network_id = $1 AND tx_hash = '0xtx_rev'`, int64(netID)).Scan(&revCount); err != nil || revCount != 1 {
+		t.Fatalf("expected 1 row for 0xtx_rev across backfill->live, got %d err=%v", revCount, err)
+	}
+
+	// 直接验证数据库硬唯一索引 uidx_chain_transfer_canonical_event 会拒绝跨 task_key 的同事件插入。
+	// Verify uidx_chain_transfer_canonical_event rejects raw cross-task duplicate inserts directly in PostgreSQL.
+	_, rawDupErr := cleanupPool.Exec(ctx,
+		`INSERT INTO chain_transfer
+		 (chain_network_id, block_id, block_number, transaction_id, tx_hash, token_id, task_key,
+		  from_address, to_address, amount, transfer_type, event_index, decoder_name, decoder_version)
+		 SELECT chain_network_id, block_id, block_number, transaction_id, tx_hash, token_id, 'raw_dup_task',
+		        from_address, to_address, amount, transfer_type, event_index, decoder_name, decoder_version
+		 FROM chain_transfer
+		 WHERE chain_network_id = $1 AND tx_hash = '0xtx1' LIMIT 1`,
+		int64(netID),
+	)
+	if rawDupErr == nil {
+		t.Fatalf("expected DB unique index uidx_chain_transfer_canonical_event to reject duplicate cross-task insert")
+	}
 }

@@ -106,4 +106,48 @@ func TestIngestMemoryStoreIdempotencyKeysetAndRollback(t *testing.T) {
 	if err != nil || len(pendingAfter) != 0 {
 		t.Fatalf("expected no pending tokens after update, got %+v err=%v", pendingAfter, err)
 	}
+
+	// 验证反向防重：先回填 alc: 记录，后执行实时扫描（不同 task_key + 规范序号）仍必须去重跳过。
+	// Verify reverse-order dedup: alc: backfill written first prevents subsequent live ingest with a different task_key.
+	alcBackfill := []model.TaskCommit{{
+		TaskKey: "bf_alchemy",
+		Records: []model.DecodedRecord{{
+			Kind: "alchemy_erc20",
+			Transfer: &model.DecodedTransfer{
+				ChainNetworkID: netID, BlockHeight: 10, TxHash: "0xrev", EventIndex: "alc:legacy:0",
+				TokenAddress: "0xtok", FromAddress: "0xa", ToAddress: "0xb", Amount: big.NewInt(55),
+				TransferType: model.TransferTypeToken,
+			},
+		}},
+	}}
+	if err := st.SaveBackfillBatch(ctx, netID, blocks[:1], alcBackfill); err != nil {
+		t.Fatal(err)
+	}
+	liveAfter := []model.TaskCommit{{
+		TaskKey: "erc20_all", LastBlock: 10, LastHash: "0xh10",
+		Records: []model.DecodedRecord{{
+			Kind: "erc20_transfer",
+			Transfer: &model.DecodedTransfer{
+				ChainNetworkID: netID, BlockHeight: 10, TxHash: "0xrev", EventIndex: "0",
+				TokenAddress: "0xtok", FromAddress: "0xa", ToAddress: "0xb", Amount: big.NewInt(55),
+				TransferType: model.TransferTypeToken,
+			},
+		}},
+	}}
+	if err := st.SaveIngestBatch(ctx, netID, blocks[:1], liveAfter); err != nil {
+		t.Fatal(err)
+	}
+	allRows, err := st.ListDecodedTransfers(ctx, model.DecodedTransferFilter{ChainNetworkID: netID, Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var revCount int
+	for _, r := range allRows {
+		if r.Transfer.TxHash == "0xrev" {
+			revCount++
+		}
+	}
+	if revCount != 1 {
+		t.Fatalf("expected exactly 1 row for 0xrev across backfill->live, got %d", revCount)
+	}
 }

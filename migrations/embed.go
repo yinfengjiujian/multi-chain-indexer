@@ -25,3 +25,9 @@ var BackfillV2SQL string
 //
 //go:embed 004_sync_gaps.sql
 var SyncGapV2SQL string
+
+// TransferGlobalUniqueV2SQL 保存 chain_transfer 跨任务全局唯一索引幂等迁移 SQL。
+// TransferGlobalUniqueV2SQL holds the idempotent global canonical transfer unique index SQL.
+//
+//go:embed 005_transfer_global_unique.sql
+var TransferGlobalUniqueV2SQL string

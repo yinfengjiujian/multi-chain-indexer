@@ -58,6 +58,10 @@ func NewIngestPostgresStore(ctx context.Context, dsn string) (*IngestPostgresSto
 		pool.Close()
 		return nil, fmt.Errorf("apply v2 sync_gap migration: %w", err)
 	}
+	if _, err := pool.Exec(ctx, migrations.TransferGlobalUniqueV2SQL); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("apply v2 transfer global unique migration: %w", err)
+	}
 	return &IngestPostgresStore{pool: pool}, nil
 }
 
@@ -311,52 +315,61 @@ func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint
 				amountStr = tr.Amount.String()
 			}
 
-			// 历史回填模式（updateCursor=false）：自动与任意实时任务已入库的同一笔转账去重，绝不重复存储。
-			// Backfill mode (!updateCursor): skip transfers already ingested by any live task.
-			if !updateCursor {
-				var exists bool
-				if strings.HasPrefix(tr.EventIndex, "alc:") {
-					if err := tx.QueryRow(ctx,
-						`SELECT EXISTS (
-						     SELECT 1 FROM chain_transfer
-						     WHERE chain_network_id = $1
-						       AND transaction_id = $2
-						       AND token_id = $3
-						       AND from_address = $4
-						       AND to_address = $5
-						       AND amount = $6
-						       AND transfer_type = $7
-						 )`,
-						int64(chainNetworkID), txID, tokenID, tr.FromAddress, tr.ToAddress, amountStr, string(tr.TransferType),
-					).Scan(&exists); err != nil {
-						return fmt.Errorf("check backfill tuple dup %s#%s: %w", tr.TxHash, tr.EventIndex, err)
-					}
-				} else {
-					if err := tx.QueryRow(ctx,
-						`SELECT EXISTS (
-						     SELECT 1 FROM chain_transfer
-						     WHERE chain_network_id = $1
-						       AND transaction_id = $2
-						       AND event_index = $3
-						 )`,
-						int64(chainNetworkID), txID, tr.EventIndex,
-					).Scan(&exists); err != nil {
-						return fmt.Errorf("check backfill event dup %s#%s: %w", tr.TxHash, tr.EventIndex, err)
-					}
+			// 全局双向防重：无论实时扫描还是历史回填、无论写入先后顺序或 task_key 是否相同，同一笔链上转账最多入库一次。
+			// Global bidirectional deduplication across live ingest, backfill, task_key values, and alc: vs canonical formats.
+			var exists bool
+			if strings.HasPrefix(tr.EventIndex, "alc:") {
+				if err := tx.QueryRow(ctx,
+					`SELECT EXISTS (
+					     SELECT 1 FROM chain_transfer
+					     WHERE chain_network_id = $1
+					       AND transaction_id = $2
+					       AND token_id = $3
+					       AND from_address = $4
+					       AND to_address = $5
+					       AND amount = $6
+					       AND transfer_type = $7
+					 )`,
+					int64(chainNetworkID), txID, tokenID, tr.FromAddress, tr.ToAddress, amountStr, string(tr.TransferType),
+				).Scan(&exists); err != nil {
+					return fmt.Errorf("check global tuple dup %s#%s: %w", tr.TxHash, tr.EventIndex, err)
 				}
-				if exists {
-					continue
+			} else {
+				if err := tx.QueryRow(ctx,
+					`SELECT EXISTS (
+					     SELECT 1 FROM chain_transfer
+					     WHERE chain_network_id = $1
+					       AND transaction_id = $2
+					       AND (
+					           event_index = $3
+					           OR (
+					               event_index LIKE 'alc:%'
+					               AND token_id = $4
+					               AND from_address = $5
+					               AND to_address = $6
+					               AND amount = $7
+					               AND transfer_type = $8
+					           )
+					       )
+					 )`,
+					int64(chainNetworkID), txID, tr.EventIndex,
+					tokenID, tr.FromAddress, tr.ToAddress, amountStr, string(tr.TransferType),
+				).Scan(&exists); err != nil {
+					return fmt.Errorf("check global event dup %s#%s: %w", tr.TxHash, tr.EventIndex, err)
 				}
 			}
+			if exists {
+				continue
+			}
 
-			// 依赖联合唯一约束 + ON CONFLICT DO NOTHING 实现重复扫描天然幂等防重。
-			// Rely on the composite unique constraint and ON CONFLICT DO NOTHING for idempotency.
+			// 依赖数据库唯一索引（含 uidx_chain_transfer_canonical_event）+ ON CONFLICT DO NOTHING 兜底并发竞态。
+			// Rely on DB unique indexes (including uidx_chain_transfer_canonical_event) and ON CONFLICT DO NOTHING for race safety.
 			if _, err := tx.Exec(ctx,
 				`INSERT INTO chain_transfer
 				 (chain_network_id, block_id, block_number, transaction_id, tx_hash, token_id, task_key,
 				  from_address, to_address, amount, transfer_type, event_index, decoder_name, decoder_version)
 				 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-				 ON CONFLICT (chain_network_id, task_key, transaction_id, event_index) DO NOTHING`,
+				 ON CONFLICT DO NOTHING`,
 				int64(chainNetworkID), blockID, int64(tr.BlockHeight), txID, tr.TxHash, tokenID, c.TaskKey,
 				tr.FromAddress, tr.ToAddress, amountStr, string(tr.TransferType), tr.EventIndex,
 				tr.DecoderName, tr.DecoderVersion,

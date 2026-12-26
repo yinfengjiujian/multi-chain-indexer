@@ -113,3 +113,11 @@ func networkLockKey(network string) int64 {
 	_, _ = h.Write([]byte("mci:" + network))
 	return int64(h.Sum64() & 0x7fffffffffffffff)
 }
+
+// backfillLockKey 生成与主扫描锁互斥分离的历史回填专用 Advisory Lock 键值，防止 api 与 indexer 双进程抢同一个回填任务。
+// backfillLockKey hashes a network key into a dedicated advisory lock key so api and indexer processes never double-claim backfill jobs.
+func backfillLockKey(network string) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("mci:backfill:" + network))
+	return int64(h.Sum64() & 0x7fffffffffffffff)
+}

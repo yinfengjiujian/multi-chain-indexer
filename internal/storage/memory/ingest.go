@@ -231,9 +231,9 @@ func (m *IngestMemoryStore) saveBatch(chainNetworkID uint64, blocks []model.RawB
 			if _, exists := m.transfers[k]; exists {
 				continue
 			}
-			// 历史回填模式（!updateCursor）：与任意已入库的实时任务转账自动合并去重。
-			// Backfill mode (!updateCursor): skip transfers already ingested by any live task.
-			if !updateCursor && m.hasDuplicateTransferLocked(chainNetworkID, rec.Transfer) {
+			// 全局双向防重：无论实时扫描还是历史回填、无论先后顺序或 task_key 是否相同，同一笔转账最多入库一次。
+			// Global bidirectional deduplication across live ingest, backfill, task_key values, and alc: vs canonical formats.
+			if m.hasDuplicateTransferLocked(chainNetworkID, rec.Transfer) {
 				continue
 			}
 			cp := *rec.Transfer
@@ -451,18 +451,20 @@ func memoryTokenType(t model.TransferType) string {
 	}
 }
 
-// hasDuplicateTransferLocked 判断回填记录是否已存在于任意实时任务中（与 PG 语义对齐）。
-// hasDuplicateTransferLocked reports whether a backfill transfer already exists under any task.
+// hasDuplicateTransferLocked 双向判断转账记录是否已存在于任意任务中（兼容规范 event_index 与 alc: 五元组）。
+// hasDuplicateTransferLocked bidirectionally checks whether a transfer already exists across any task or alc: format.
 func (m *IngestMemoryStore) hasDuplicateTransferLocked(chainNetworkID uint64, tr *model.DecodedTransfer) bool {
 	isAlc := strings.HasPrefix(tr.EventIndex, "alc:")
 	for _, row := range m.transferRows {
 		if row.Transfer.ChainNetworkID != chainNetworkID || row.Transfer.TxHash != tr.TxHash {
 			continue
 		}
-		if !isAlc {
-			if row.Transfer.EventIndex == tr.EventIndex {
-				return true
-			}
+		if !isAlc && row.Transfer.EventIndex == tr.EventIndex {
+			return true
+		}
+		// 若任一侧为 alc: 格式，则按五元组 (token, from, to, amount, type) 双向兜底去重。
+		// When either side uses an alc: locator, fall back to bidirectional 5-tuple matching.
+		if !isAlc && !strings.HasPrefix(row.Transfer.EventIndex, "alc:") {
 			continue
 		}
 		amtMatch := (row.Transfer.Amount == nil && tr.Amount == nil) ||

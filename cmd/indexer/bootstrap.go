@@ -15,6 +15,7 @@ import (
 	evmplanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/planner"
 	evmscanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/scanner"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/config"
+	coreerrors "github.com/yinfengjiujian/multi-chain-indexer/internal/core/errors"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/ports"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/runner"
@@ -114,22 +115,22 @@ func run(ctx context.Context, stop context.CancelFunc, mode app.Mode, basePath, 
 		go startHTTPServer(httpSrv, logger, cfg.Server.Addr, mode, stop)
 	}
 
-	// 第 6 步：运行主调度器与后台 Worker；纯 api 模式仅阻塞等待退出信号。
-	// Step 6: Run scheduler and background workers, or block on ctx in api-only mode.
+	// 第 6 步：运行主调度器与后台 Worker；纯 api 模式仅运行独立的回填 Worker 并阻塞等待退出信号。
+	// Step 6: Run scheduler and background workers, or run only backfill worker(s) while blocking on ctx in api mode.
+	waitBG := startBackgroundJobs(ctx, setup.bgJobs)
 	if mode == app.ModeAll || mode == app.ModeIndexer {
 		if len(setup.workers) == 0 {
 			return errors.New("no runnable chain workers configured (enable at least one task)")
 		}
-		waitBG := startBackgroundJobs(ctx, setup.bgJobs)
 		sched, err := scheduler.New(logger, setup.workers...)
 		if err != nil {
 			return err
 		}
 		_ = sched.Run(ctx)
-		waitBG()
 	} else {
 		<-ctx.Done()
 	}
+	waitBG()
 
 	// 第 7 步：优雅排空 HTTP 在途请求（最长 5 秒）。
 	// Step 7: Gracefully drain in-flight HTTP requests for up to 5 seconds.
@@ -264,7 +265,41 @@ func setupOneChain(
 		Adapter:        adapter,
 	})
 
-	if pgStore != nil && (mode == app.ModeAll || mode == app.ModeIndexer) {
+	sc := evmscanner.NewEVMScanner(adapter, evmscanner.Options{
+		ChainNetworkID:  netID,
+		HeaderBatchSize: target.HeaderBatchSize,
+	})
+	providers := buildHistoryProviders(target.Key, target.RPCTimeout)
+	setup.historyProviders[netID] = providers.ListNames()
+
+	// 独立挂接历史回填 Worker（由专用 backfill:<network> 建议锁保护，保证 api 与 indexer 并发时不会双抢同一任务）。
+	// Mount standalone backfill worker guarded by a dedicated backfill:<network> advisory lock across all/indexer/api modes.
+	mountBackfill := true
+	if pgStore != nil {
+		bfLockKey := backfillLockKey(target.Key)
+		bfLock, err := pgStore.AcquireAdvisoryLock(ctx, bfLockKey)
+		if errors.Is(err, coreerrors.ErrLockHeld) {
+			mountBackfill = false
+			logger.Info("backfill advisory lock held by another instance; skipping backfill worker", "network", target.Key, "lockKey", bfLockKey)
+		} else if err != nil {
+			return err
+		} else {
+			setup.closers = append(setup.closers, func() { _ = bfLock.Release(context.Background()) })
+			logger.Info("acquired backfill advisory lock", "network", target.Key, "lockKey", bfLockKey)
+		}
+	}
+	if mountBackfill {
+		setup.bgJobs = append(setup.bgJobs, newBackfillJob(logger, st, netID, adapter, sc, providers))
+		logger.Info("backfill worker ready", "network", target.Key, "networkID", netID, "mode", mode)
+	}
+
+	// 纯 api 模式仅服务 HTTP 接口与按需历史回填，不启动实时扫块、tokenmeta 或 webhook。
+	// Pure api mode skips live scanning, tokenmeta, and webhook workers to avoid live-scan RPC usage.
+	if mode == app.ModeAPI {
+		return nil
+	}
+
+	if pgStore != nil {
 		lockKey := networkLockKey(target.Key)
 		lock, err := pgStore.AcquireAdvisoryLock(ctx, lockKey)
 		if err != nil {
@@ -283,10 +318,6 @@ func setupOneChain(
 		return nil
 	}
 
-	sc := evmscanner.NewEVMScanner(adapter, evmscanner.Options{
-		ChainNetworkID:  netID,
-		HeaderBatchSize: target.HeaderBatchSize,
-	})
 	pl := evmplanner.NewEVMPlanner()
 	pol := evmfinality.NewEVMFinalityPolicy(evmfinality.PolicyOptions{
 		Confirmations:    target.Confirmations,
@@ -321,16 +352,11 @@ func setupOneChain(
 		},
 	})
 
-	providers := buildHistoryProviders(target.Key, target.RPCTimeout)
-	setup.historyProviders[netID] = providers.ListNames()
-
-	if mode == app.ModeAll || mode == app.ModeIndexer {
-		jobs, _, err := buildChainBackgroundJobs(logger, met, st, pgStore, target, netID, tasks, adapter, sc)
-		if err != nil {
-			return err
-		}
-		setup.bgJobs = append(setup.bgJobs, jobs...)
+	jobs, err := buildChainBackgroundJobs(logger, met, st, pgStore, target, netID, tasks)
+	if err != nil {
+		return err
 	}
+	setup.bgJobs = append(setup.bgJobs, jobs...)
 
 	logger.Info("chain worker ready", "network", target.Key, "networkID", netID, "chainID", ident.NativeChainID, "enabledTasks", len(tasks), "initialStartBlock", startBlock)
 	return nil

@@ -62,3 +62,20 @@ func TestResolveInitialStartBlock(t *testing.T) {
 		})
 	}
 }
+
+// TestBackfillLockKeyDistinctFromNetworkLock 验证历史回填专用锁键与主扫描锁键确定且相互隔离。
+// TestBackfillLockKeyDistinctFromNetworkLock verifies backfill lock keys are deterministic and disjoint from live ingest lock keys.
+func TestBackfillLockKeyDistinctFromNetworkLock(t *testing.T) {
+	net := "ethereum-sepolia"
+	mainKey := networkLockKey(net)
+	bfKey := backfillLockKey(net)
+	if bfKey <= 0 || mainKey <= 0 {
+		t.Fatalf("expected non-negative positive lock keys: main=%d backfill=%d", mainKey, bfKey)
+	}
+	if mainKey == bfKey {
+		t.Fatalf("expected backfillLockKey to differ from networkLockKey, both=%d", bfKey)
+	}
+	if bfKey != backfillLockKey(net) {
+		t.Fatalf("expected deterministic backfillLockKey")
+	}
+}
