@@ -669,6 +669,14 @@ flowchart TD
 | 停止几天后重启（已有游标） | 忽略 `start_block`，永远从数据库 `indexer_cursor` 记录的 **`last_scanned_height + 1`** 接着追到最新安全块（防误重置游标） |
 | 已跑过但想补以前某段老块 | 不要改主游标，使用管理后台「补历史」独立回填（自动去重）；测试库想彻底重扫需先清空对应链的 `indexer_cursor` |
 
+### 节点选型与免费额度实战速查（ETH / TRON / Solana）
+
+- **主网实测结论**：
+  - **ETH 主网（Alchemy Free 30M CUs/月）**：191 个 finalized 块 / 65,785 笔 ERC-20 & NFT + 420+ 代币补全仅消耗约 **43K CUs**（峰值 `64.7 / 500 CU/s`），稳态下基本可常驻；公共节点 `publicnode` 仅支持单块全量 `eth_getLogs`。
+  - **TRON 主网（TronGrid Free）**：原生 `TRX`（`getnowblock` + `getblockbynum`）与按地址回填 `TRC-20` 可用；全网扫 `TRC-20`（`/wallet/gettransactioninfobyblocknum`）因单块 400+ 笔回执极易触发 `suspended for 30 s`，长期全量采集需升级 TronGrid Pro / QuickNode / GetBlock / Chainstack 或自建全节点。
+  - **Solana（Stage 6）**：Devnet 免费畅通；主网 ~0.4s/Slot 且每 Slot 数千笔交易，全网扫必须上付费/私有节点，免费 Key 仅适合按地址/Mint 定向拉取（Alchemy / Helius）。
+- **按地址规模选模式**：**< 50 地址**走逐地址 API 省 99% 流量；**500 ～ 10,000+ 地址**改走全网扫块 + `AddressScope` 内存 `O(1)` 过滤（1 万地址仅 < 1MB 内存，加到 10 万地址 RPC 成本不涨）；冷热分层可进一步压低免费额度消耗。
+
 ---
 
 ## 十一、我们的协作方式：AI 导师式 6 步开发法

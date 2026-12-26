@@ -164,6 +164,34 @@ All chain families share the same `resolveInitialStartBlock` + `indexer_cursor` 
 
 ---
 
+## RPC Node Selection, Free-Tier Limits & Collection Strategy
+
+### 1. Real-World Free-Tier Boundaries Across Chains
+
+| Chain | Block / Slot Time | Testnet (Free) | Mainnet Full-Block Scan (Free Key) | Best Use of Free Keys on Mainnet |
+| --- | --- | --- | --- | --- |
+| **ETH** | ~12s / block | ✅ Sepolia smooth | ✅ **Alchemy Free tier holds steady** (`ERC-20 + ERC-721`, `batch_size: 10`) | Full token scan + per-address backfill (keep native ETH off to save CUs) |
+| **TRON** | ~3s / block | ✅ Nile smooth (`TRX + TRC-20`) | ⚠️ Native `TRX` OK; full `TRC-20` hits `suspended for 30 s` (400+ receipts/block) | Native `TRX` scan or per-address `TRC-20` backfill; paid node for full `TRC-20` |
+| **Solana** | ~0.4s / slot | ✅ Devnet smooth | ❌ Public nodes throttle aggressively (1,000–3,000 txs/slot) | Devnet full validation + mainnet per-address/Mint queries (Alchemy / Helius) |
+
+> **Observed Alchemy Mainnet Usage (Free 30M CUs/month)**:
+> - Ingesting **191 finalized blocks / 65,785 ERC-20 & NFT transfers + enriching 420+ token metadata entries** consumed only **~43K CUs** (peak `64.7 / 500 CU/s`).
+> - Public nodes such as `ethereum-rpc.publicnode.com` allow only 1-block unrestricted `eth_getLogs` and prune older history; failover to `ALCHEMY_MAINNET_RPC_URL` handles `-32701` and `4444` automatically.
+
+### 2. Choosing a Strategy by Watched Address Count
+
+> **Few addresses (< 50): query per address. Many addresses (500–10,000+): scan blocks + filter in memory (`O(1)`).**
+
+| Watched Address Scale | Recommended Mode | Why |
+| --- | --- | --- |
+| **1 – 50** | **Per-address API polling / backfill** | `alchemy_getAssetTransfers`, TronGrid `/v1/accounts/{addr}/transactions/trc20`, or Solana `getSignaturesForAddress` skip 99%+ unrelated txs — **free keys cover all three mainnets** |
+| **500 – 10,000+** | **Full-block scan + in-memory `AddressScope` filter** | Polling 10,000 addresses every minute takes **14.4M requests/day**; scanning each block once and filtering against an in-memory map (< 1 MB for 10K addresses) keeps **RPC cost flat even at 100K+ addresses** |
+| **Mixed (cold/hot)** | **Active addresses hot + dormant cold sweep** | Poll only active deposit addresses frequently and reconcile idle accounts on a slow schedule |
+
+> **Production Note**: For 24/7 full-block mainnet ingestion on **TRON TRC-20** or **Solana**, use a commercial provider (TronGrid Pro / QuickNode / GetBlock / Chainstack / Helius) or a dedicated node, and always isolate **mainnet vs testnet API keys and databases**.
+
+---
+
 ## Design Docs
 
 - [Multi-Chain Architecture Blueprint](docs/MULTI_CHAIN_BLUEPRINT.md) (Chinese)
