@@ -49,7 +49,7 @@ chains:
     adapter: evm
     # 是否启用本条链的采集与校验
     # Whether this chain network is enabled.
-    enabled: false
+    enabled: true
     # 节点 RPC 地址占位符（从环境变量注入，避免泄露 API Key）
     # RPC endpoint placeholder injected from environment variables.
     rpc_url: ${SEPOLIA_RPC_URL}
