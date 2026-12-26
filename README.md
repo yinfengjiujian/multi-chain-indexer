@@ -38,8 +38,8 @@
   - `internal/observability/{logging,metrics}`：`slog` text/json + URL 脱敏、零依赖 Prometheus 文本格式 `/metrics`（含 `indexer_rpc_failovers_total`、`indexer_sync_gaps_total`）。
   - `internal/api`：纯标准库 `net/http` 提供 `/healthz`、`/metrics`、HMAC-SHA256 登录鉴权（`/api/v1/auth/*`）、查询接口（`/api/v1/{chains,status,tasks,transfers}`）、管理 CRUD（`/api/v1/{watched-addresses,webhooks,webhook-deliveries,failed-events}`）、双模式回填接口（`/api/v1/{backfill-config,backfill-jobs}`）以及同步缺口接口（`/api/v1/sync-gaps`）。
   - `web/`：模块化 **Vue 3 + `vue-router` + TypeScript + `viem`** 管理后台（共 11 个视图：登录、概览、转账流水、任务与游标、监听地址、**补历史 (RPC)**、**补历史 (API：Alchemy / TronGrid)**、Webhook 管理、死信队列、**同步缺口**、钱包演示；顶部支持暗色多链切换下拉框与历史只读链查看）。
-- **Phase 2（TRON Nile 异构链适配器）已实现并通过与 Sepolia 的双链并行实链入库验收**：
-  - `internal/chains/tron/{address,client,finality,decoder,planner,scanner,tokenmeta,trongrid}`：纯标准库 Base58Check 编解码（严格保留大小写）、全节点 HTTP JSON-API 客户端（创世防混库 `0xcd8690dc`、`/walletsolidity/getnowblock` 固化高度、可选 `TRON-PRO-API-KEY`）、`tron/trc20_transfer@v1` 与 `tron/native_transfer@v1` 解码器、失败交易过滤、跨链复用 `tokenmeta.Worker`（自动补全 `TRX/6` 与 `TRC-20` 代币，数据库按链家族区分 `ERC20`/`TRC20`/`SPL`）及 `trongrid` 历史回填插件。
+- **Phase 2（TRON Nile & Mainnet 异构链适配器）已实现并通过双测试网 + 双主网并行实链入库验收**：
+  - `internal/chains/tron/{address,client,finality,decoder,planner,scanner,tokenmeta,trongrid}`：纯标准库 Base58Check 编解码（严格保留大小写）、全节点 HTTP JSON-API 客户端（创世防混库 Nile `0xcd8690dc` / Mainnet `0x2b6653dc`、固化高度、最小请求间隔限速、`429 Retry-After` 与 `suspended for N s` 退避、可选 `TRON-PRO-API-KEY`）、**1~5 个任意 TRC-20 合约自动下推 TronGrid `/v1/contracts/{addr}/events`（不支持时自动回退整块回执）**、`recentBlocks` 缓存防重复拉块、`tron/trc20_transfer@v1` 与 `tron/native_transfer@v1` 解码器、失败交易过滤、跨链复用 `tokenmeta.Worker`（自动补全 `TRX/6` 与 `TRC-20` 代币，数据库按链家族区分 `ERC20`/`TRC20`/`SPL`）及 `trongrid` 历史回填插件。
 - **待扩展模块（占位骨架）**：`internal/engine/finality`、`api/{handler,router}`、`chains/solana`（Phase 3）。
 
 ---
@@ -93,6 +93,13 @@ multi-chain-indexer/
 ---
 
 ## 快速启动
+
+### 环境对照与启动命令（测试 vs 生产）
+
+| 环境 | 配置文件 / 环境变量 | PostgreSQL 库 | 后端端口 / 前端入口 | 启动命令 |
+| --- | --- | --- | --- | --- |
+| **测试环境（Sepolia + Nile）** | `configs/test.yaml` + `.env`（参考 `.env.example`） | `multi_chain_indexer` | `:18080` / `http://localhost:5173/` | `./scripts/start-test.sh`（仅 API/回填加 `--mode=api`） |
+| **生产环境（ETH + TRON 主网）** | `configs/production.yaml` + `.env.production`（参考 `.env.production.example`） | `multi_chain_indexer_prod`（独立库） | `:28080` / `http://localhost:4173/`（预览） | `./scripts/start-prod.sh --preview`（正式服务器去 `--preview` 并由 Nginx 反代） |
 
 ### 方式 1：Docker Compose（PostgreSQL + Indexer）
 

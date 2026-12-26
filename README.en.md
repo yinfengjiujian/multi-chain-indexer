@@ -38,8 +38,8 @@ Just like payment details exist inside Stripe/PayPal yet businesses still sync t
   - `internal/observability/{logging,metrics}`: `slog` text/json logger with URL redaction and zero-dependency Prometheus `/metrics` (including `indexer_rpc_failovers_total` and `indexer_sync_gaps_total`).
   - `internal/api`: Stdlib `net/http` server exposing `/healthz`, `/metrics`, HMAC-SHA256 login (`/api/v1/auth/*`), query endpoints (`/api/v1/{chains,status,tasks,transfers}`), admin CRUD (`/api/v1/{watched-addresses,webhooks,webhook-deliveries,failed-events}`), dual-mode backfill routes (`/api/v1/{backfill-config,backfill-jobs}`), and sync gap routes (`/api/v1/sync-gaps`).
   - `web/`: Modular **Vue 3 + `vue-router` + TypeScript + `viem`** admin console (11 views: login, overview, transfers, tasks, watched addresses, **RPC backfill**, **API backfill (Alchemy / TronGrid)**, webhooks, DLQ, **sync gaps**, and MetaMask wallet demo, with a dark-theme global chain switcher).
-- **Phase 2 (TRON Nile Adapter) implemented & verified live alongside Sepolia**:
-  - `internal/chains/tron/{address,client,finality,decoder,planner,scanner,tokenmeta,trongrid}`: stdlib Base58Check codec preserving casing, HTTP JSON-API client (genesis anti-mixup `0xcd8690dc`, `/walletsolidity/getnowblock` solidified head, optional `TRON-PRO-API-KEY`), `tron/trc20_transfer@v1` & `tron/native_transfer@v1` decoders, failed-tx filtering, shared `tokenmeta.Worker` enrichment (`TRX/6` & `TRC-20`, with `chain_token.token_type` classified as `ERC20`/`TRC20`/`SPL`), and `trongrid` `HistoryProvider` plugin with block-height resolution.
+- **Phase 2 (TRON Nile & Mainnet Adapter) implemented & verified live alongside Ethereum**:
+  - `internal/chains/tron/{address,client,finality,decoder,planner,scanner,tokenmeta,trongrid}`: stdlib Base58Check codec preserving casing, HTTP JSON-API client (genesis anti-mixup Nile `0xcd8690dc` / Mainnet `0x2b6653dc`, solidified head, `MinInterval` pacing, `429 Retry-After` & `suspended for N s` backoff, optional `TRON-PRO-API-KEY`), **automatic per-contract TronGrid `/v1/contracts/{addr}/events` push-down for 1–5 arbitrary TRC-20 contracts (with automatic 404 fallback)**, bounded `recentBlocks` cache, `tron/trc20_transfer@v1` & `tron/native_transfer@v1` decoders, failed-tx filtering, shared `tokenmeta.Worker` enrichment (`TRX/6` & `TRC-20`, classified as `ERC20`/`TRC20`/`SPL`), and `trongrid` `HistoryProvider` plugin.
 - **Scaffolded for Later Phases**: `internal/engine/finality`, `api/{handler,router}`, and `chains/solana` (Phase 3).
 
 ---
@@ -93,6 +93,13 @@ multi-chain-indexer/
 ---
 
 ## Quick Start
+
+### Test vs Production Environments
+
+| Environment | Config / Env File | PostgreSQL DB | API Port / Frontend | Launch Command |
+| --- | --- | --- | --- | --- |
+| **Test (Sepolia + Nile)** | `configs/test.yaml` + `.env` (`.env.example`) | `multi_chain_indexer` | `:18080` / `http://localhost:5173/` | `./scripts/start-test.sh` (or `--mode=api`) |
+| **Production (ETH + TRON Mainnet)** | `configs/production.yaml` + `.env.production` (`.env.production.example`) | `multi_chain_indexer_prod` | `:28080` / `http://localhost:4173/` (preview) | `./scripts/start-prod.sh --preview` (serve `web/dist` behind Nginx in prod) |
 
 ### Option 1: Docker Compose (PostgreSQL + Indexer)
 

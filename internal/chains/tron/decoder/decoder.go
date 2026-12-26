@@ -28,6 +28,23 @@ var (
 	_ ports.Decoder = (*TRXTransferDecoder)(nil)
 )
 
+// TRC20ParsedPayload 封装 TronGrid /v1/contracts/{addr}/events 返回的已解析 Transfer 事件字段。
+// TRC20ParsedPayload carries pre-decoded Transfer fields from TronGrid's contract events API.
+type TRC20ParsedPayload struct {
+	// 发出事件的 TRC-20 合约地址（Base58 T...）。
+	// Emitting TRC-20 contract address.
+	ContractAddress string
+	// 发送方地址（20 字节 0x hex、41 hex 或 Base58 T...）。
+	// Sender address.
+	From string
+	// 接收方地址（20 字节 0x hex、41 hex 或 Base58 T...）。
+	// Recipient address.
+	To string
+	// 最小单位精确金额（*big.Int）。
+	// Exact base-unit transfer amount.
+	Amount *big.Int
+}
+
 // TRC20LogPayload 封装波场单条 TRC-20 原始日志字段（供 Decoder 解析）。
 // TRC20LogPayload carries raw TVM log fields passed to TRC20TransferDecoder.
 type TRC20LogPayload struct {
@@ -88,6 +105,30 @@ func (d *TRC20TransferDecoder) Decode(_ context.Context, event *model.RawEvent) 
 	}
 	if event.TopicOrType != "" && !strings.EqualFold(strings.TrimPrefix(event.TopicOrType, "0x"), TopicTRC20Transfer) {
 		return nil, nil
+	}
+	if parsed, ok := event.Payload.(*TRC20ParsedPayload); ok && parsed != nil {
+		if parsed.Amount == nil {
+			return nil, nil
+		}
+		return []model.DecodedRecord{{
+			Kind:       d.Name(),
+			DecoderKey: "tron/trc20_transfer@v1",
+			Transfer: &model.DecodedTransfer{
+				ChainNetworkID: event.ChainNetworkID,
+				BlockHeight:    event.BlockHeight,
+				BlockHash:      event.BlockHash,
+				TxHash:         event.TxHash,
+				TxIndex:        event.TxIndex,
+				EventIndex:     event.EventIndex,
+				TokenAddress:   tronaddr.Normalize(parsed.ContractAddress),
+				FromAddress:    tronaddr.Normalize(parsed.From),
+				ToAddress:      tronaddr.Normalize(parsed.To),
+				Amount:         new(big.Int).Set(parsed.Amount),
+				TransferType:   model.TransferTypeToken,
+				DecoderName:    d.Name(),
+				DecoderVersion: d.Version(),
+			},
+		}}, nil
 	}
 	payload, ok := event.Payload.(*TRC20LogPayload)
 	if !ok || payload == nil {

@@ -1,15 +1,23 @@
 # ==============================================================================
-# 生产环境配置模板（主网）/ Production Environment Configuration (Mainnet)
+# 生产环境配置（主网）/ Production Environment Configuration (Mainnet)
 # ==============================================================================
-# 安全红线 / Safety Rules:
-#   1. 敏感参数仅允许使用 ${ENV_VAR} 占位符，严禁在 YAML 中写入明文密钥或密码
-#      Secrets must use ${ENV_VAR} placeholders only; never commit plaintext secrets.
-#   2. 主网默认全部 enabled: false，请核对 .env.production（独立生产库 + 商业节点）后再手动开启
-#      All mainnets default to enabled: false; enable only after verifying .env.production.
-#   3. start_block 规则（ETH / TRON / Solana 一致）：
+# 使用方式 / How to Use:
+#   1. 环境变量文件：.env.production（由 .env.production.example 复制，严禁提交到 Git，严禁与测试 .env 混用）
+#   2. 独立生产数据库：multi_chain_indexer_prod（与测试库严格隔离，上线请开启定期备份与 sslmode=require）
+#   3. 启动命令：
+#      - 本地构建并带前端预览：./scripts/start-prod.sh --preview  →  http://localhost:4173/
+#      - 正式服务器后端运行：  ./scripts/start-prod.sh（API 监听 :28080，建议 Nginx/Caddy 套 HTTPS 反代）
+#   4. 端口约定：生产 API 使用 :28080（避开本机 Java 常用的 :8080）；测试 API 使用 :18080
+#   5. TRON 主网两种用法：
+#      - 免费 Key 省流量模式（推荐当前验证）：tron_mainnet_trc20_all=false + tron_mainnet_usdt_only=true
+#        （1~5 个任意 TRC-20 合约自动走 TronGrid 轻量 /v1/contracts/{addr}/events，实测零 429）
+#      - 付费/私有节点全量模式：将 tron_mainnet_trc20_all=true，batch_size: 5~10，poll_interval: 3s~6s
+#   6. start_block 规则（ETH / TRON / Solana 一致）：
 #      - 0：首次无游标时从最新安全块起步；> 0：从指定高度起步（同链多任务取最小非零值）
 #      - 仅在数据库 indexer_cursor 尚无该链游标时生效！已有游标重启永远从 cursor+1 续追
 #      - 严禁生产环境误从创世块全扫！
+#   7. 安全红线：敏感参数仅允许使用 ${ENV_VAR} 占位符；主网与测试网必须使用独立 API Key！
+# ==============================================================================
 
 # 运行环境标识（必须为 production，启动强校验 database.dsn 非空）
 # Runtime environment identifier (must be production; enforces non-empty database.dsn).
@@ -227,6 +235,28 @@ chains:
         scope_params: {}
         start_block: 0
         enabled: true
+
+      # 示例任务：按合约精准监听（支持任意 TRC-20 合约，不止 USDT！）
+      #   - 当 contracts 为 1~5 个且未启用全量 trc20 任务时，TRONScanner 自动下推轻量接口
+      #     GET /v1/contracts/{contract}/events?event_name=Transfer&block_number=...，
+      #     避免拉取整块 400+ 笔回执，大幅节省节点流量与请求额度；
+      #   - 可填入 USDT / USDC / USDD / JST / 任意自定义 TRC-20 合约地址；
+      #   - 若同时启用了全量 tron_mainnet_trc20_all，合并计划会变成 FullScan，走整块扫描一次拿齐全部合约；
+      #   - 若节点不支持 REST 事件 API（如裸 java-tron），自动平滑回退整块扫描。
+      # Example: contract-scoped TRC-20 task (works for ANY TRC-20 contract).
+      # Automatically pushes down to TronGrid's /v1/contracts/{addr}/events for 1-5 contracts
+      # when no full-scan TRC-20 task is enabled; falls back cleanly on unsupported nodes.
+      - task_key: tron_mainnet_usdt_only
+        decoder: trc20_transfer
+        decoder_version: v1
+        scope: contract
+        scope_params:
+          contracts:
+            # 波场主网官方 USDT 合约（可增删为任意 TRC-20 合约）
+            # TRON mainnet USDT contract (replace or add any TRC-20 contracts).
+            - TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t
+        start_block: 0
+        enabled: false
 
   # ----------------------------------------------------------------------------
   # 3. Solana 主网（预留）/ Solana Mainnet (Phase 3 Placeholder)

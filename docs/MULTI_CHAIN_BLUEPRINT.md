@@ -659,6 +659,7 @@ flowchart TD
 - [x] **Step 13f**：回填升级为**多链插件化 + 跨任务自动去重**：新增 `HistoryProvider` / `HistoryProviderRegistry`（`provider.go`，预留 TRON `trongrid` / Solana `helius`）、Alchemy `canonicalEventIndex` 归一化（`"tx"` / 真实 `logIndex`）、`SaveBackfillBatch` 跨 `task_key` 自动查重（规范事件按 `(net, tx, event_index)`、`alc:` 按业务五元组兜底）、严格区分 `ALCHEMY_SEPOLIA_RPC_URL` / `ALCHEMY_MAINNET_RPC_URL`，前端按 `chainType` 动态切换资产选项
 - [x] **Step 13g**：生产容错、全局防重与运维脚本加固：新增 `ErrHistoryPruned`（EIP-4444 `4444` 明确诊断与延长重试间隔）、`FailoverClient` 主备多 RPC 故障切换（`rpc_urls` 遇限流/超时/`4444`/`-32701` 自动切归档备节点）、`sync_gap` 表与双策略（`004_sync_gaps.sql`，`halt` / `skip_and_record` 相邻合并及 `/api/v1/sync-gaps` 接口）、修复 `bootstrap.go` 漏传 `StartBlock`、支持 `--mode=api` 挂载独立回填 Worker（专用 `backfill:<network>` 建议锁防与 `indexer` 双抢）、新增全局硬唯一索引 `005_transfer_global_unique.sql`（`uidx_chain_transfer_canonical_event`）与双向 `alc:` 五元组防重（实测 Sepolia 追块 410 块零缺口、跨地址回填零重复）、新增 `scripts/start-test.sh` / `scripts/start-prod.sh`
 - [x] **Step 14**：完成 Stage 5（TRON Nile 适配器 `internal/chains/tron/`：Base58Check 编解码、全节点 HTTP 客户端、固化高度、TRC-20 / 原生 TRX 解码、失败交易过滤与 `trongrid` 历史回填插件，通过单测与 Nile 实链只读验收）
+- [x] **Step 14b**：完成双主网实链验收与 TRON 性能优化：修复多任务扇出静默跳过、`tokenmeta.MetaResolver` 跨链共用、`ERC20/TRC20/SPL` 按链分类、全局多链切换（含只读历史链）、生产端口调整 `:28080`（避开本机 `:8080`）+ `vite preview.proxy`、`MinInterval` 限速 + `suspended for N s` 退避、`recentBlocks` 缓存去重拉块，以及 **1~5 个任意 TRC-20 合约自动下推 TronGrid `/v1/contracts/{addr}/events`（不支持时自动回退整块回执，实测主网单块 99 笔 USDT 零 429）**
 
 ### 常用配置规则速查：`start_block` 与断点续扫（ETH / TRON 通用）
 

@@ -2,6 +2,8 @@ package scanner
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"math/big"
 	"strconv"
 	"strings"
@@ -21,11 +23,21 @@ var (
 	_ ports.EventScanner = (*TRONScanner)(nil)
 )
 
+// MaxPushDownContracts 定义按合约下推 TronGrid 事件接口的合约数量上限（超出时切回整块回执扫描更省请求）。
+// MaxPushDownContracts caps how many contracts use per-contract TronGrid event push-down before falling back to full-block scans.
+const MaxPushDownContracts = 5
+
 // BlockFetcher 抽象 TRONScanner 所需的最小波场节点读取能力（便于单测注入 Mock）。
 // BlockFetcher abstracts the minimal TRON node queries required by TRONScanner.
 type BlockFetcher interface {
 	GetBlockByNum(ctx context.Context, num uint64) (tronclient.Block, error)
 	GetTransactionInfoByBlockNum(ctx context.Context, num uint64) ([]tronclient.TransactionInfo, error)
+}
+
+// ContractEventFetcher 是支持按合约地址下推 Transfer 事件的可选接口（TronGrid /v1/contracts/*/events）。
+// ContractEventFetcher is an optional interface implemented by TronGrid-compatible clients for contract-scoped push-down.
+type ContractEventFetcher interface {
+	GetContractTransferEvents(ctx context.Context, contractB58 string, blockNumber uint64) ([]tronclient.ContractEvent, error)
 }
 
 // Options 配置 TRONScanner 所属的链网络 ID。
@@ -133,6 +145,21 @@ func (s *TRONScanner) FetchEvents(ctx context.Context, plan model.QueryPlan) ([]
 			out = append(out, extractNativeEvents(s.opts.ChainNetworkID, h, blockHash, blk.Transactions)...)
 		}
 		if wantTRC20 {
+			// 当指定了少量合约（1..MaxPushDownContracts，任意 TRC-20 均适用）且节点支持时，优先走轻量按合约事件接口；
+			// 若节点不支持 REST 事件 API（裸 java-tron），则自动平滑回退到整块回执扫描。
+			// Prefer lightweight per-contract TronGrid event push-down when scoped to a few contracts, falling back automatically on unsupported nodes.
+			if len(contractSet) > 0 && len(contractSet) <= MaxPushDownContracts {
+				if cef, ok := s.client.(ContractEventFetcher); ok {
+					evs, fbNeeded, err := s.fetchTRC20ByContracts(ctx, cef, h, blockHash, contractSet)
+					if err != nil {
+						return nil, err
+					}
+					if !fbNeeded {
+						out = append(out, evs...)
+						continue
+					}
+				}
+			}
 			infos, err := s.client.GetTransactionInfoByBlockNum(ctx, h)
 			if err != nil {
 				return nil, err
@@ -141,6 +168,84 @@ func (s *TRONScanner) FetchEvents(ctx context.Context, plan model.QueryPlan) ([]
 		}
 	}
 	return out, nil
+}
+
+// fetchTRC20ByContracts 逐个合约调用 TronGrid /v1/contracts/{addr}/events?event_name=Transfer&block_number=...；
+// 若遇到 ErrEventsAPINotSupported 则返回 fallback=true 交由调用方回退整块扫描。
+// fetchTRC20ByContracts queries TronGrid events per contract, returning fallback=true if the node lacks the REST endpoint.
+func (s *TRONScanner) fetchTRC20ByContracts(
+	ctx context.Context,
+	cef ContractEventFetcher,
+	height uint64,
+	blockHash string,
+	contractSet map[string]struct{},
+) ([]model.RawEvent, bool, error) {
+	var out []model.RawEvent
+	for contractB58 := range contractSet {
+		events, err := cef.GetContractTransferEvents(ctx, contractB58, height)
+		if err != nil {
+			if errors.Is(err, tronclient.ErrEventsAPINotSupported) {
+				return nil, true, nil
+			}
+			return nil, false, err
+		}
+		for _, ev := range events {
+			if ev.EventName != "" && !strings.EqualFold(ev.EventName, "Transfer") {
+				continue
+			}
+			fromRaw := eventFieldString(ev.Result, "from", "0")
+			toRaw := eventFieldString(ev.Result, "to", "1")
+			valRaw := eventFieldString(ev.Result, "value", "2")
+			if fromRaw == "" || toRaw == "" || valRaw == "" {
+				continue
+			}
+			amt, ok := new(big.Int).SetString(valRaw, 10)
+			if !ok {
+				continue
+			}
+			fromB58 := tronaddr.Normalize(fromRaw)
+			toB58 := tronaddr.Normalize(toRaw)
+			txHash := strings.ToLower(strings.TrimSpace(ev.TransactionID))
+			tokenB58 := tronaddr.Normalize(ev.ContractAddress)
+			if tokenB58 == "" {
+				tokenB58 = contractB58
+			}
+			out = append(out, model.RawEvent{
+				ChainNetworkID: s.opts.ChainNetworkID,
+				ChainType:      model.ChainTypeTRON,
+				BlockHeight:    height,
+				BlockHash:      blockHash,
+				TxHash:         txHash,
+				TxIndex:        uint(ev.EventIndex),
+				EventIndex:     strconv.Itoa(ev.EventIndex),
+				ContractAddr:   tokenB58,
+				Participants:   []string{fromB58, toB58},
+				TopicOrType:    decoder.TopicTRC20Transfer,
+				Payload: &decoder.TRC20ParsedPayload{
+					ContractAddress: tokenB58,
+					From:            fromB58,
+					To:              toB58,
+					Amount:          amt,
+				},
+			})
+		}
+	}
+	return out, false, nil
+}
+
+// eventFieldString 从 TronGrid 事件 result map 中按主字段名或位置下标提取字符串值。
+// eventFieldString extracts a string field from a TronGrid event result map using primary or positional keys.
+func eventFieldString(m map[string]any, primary, positional string) string {
+	for _, k := range []string{primary, positional} {
+		v, ok := m[k]
+		if !ok || v == nil {
+			continue
+		}
+		if s := strings.TrimSpace(fmt.Sprint(v)); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 // extractNativeEvents 从区块交易列表提取成功的非零 TransferContract（原生 TRX）事件。

@@ -26,6 +26,10 @@ var (
 	_ ports.FinalizedHeightProvider = (*Client)(nil)
 )
 
+// ErrEventsAPINotSupported 表示当前波场节点不提供 TronGrid REST /v1/contracts/*/events 接口（如裸 java-tron 节点）。
+// ErrEventsAPINotSupported indicates the node does not expose TronGrid's /v1/contracts/*/events endpoint.
+var ErrEventsAPINotSupported = errors.New("tron contract events api not supported")
+
 // tronSuspendedRE 匹配 TronGrid 429 JSON 错误体中的 "suspended for 30 s" 冷却秒数。
 // tronSuspendedRE matches TronGrid's non-standard JSON cooldown message ("suspended for N s").
 var tronSuspendedRE = regexp.MustCompile(`suspended for (\d+)\s*s`)
@@ -334,6 +338,136 @@ func BlockToRawBlock(chainNetworkID uint64, blk Block, finality model.FinalitySt
 		Timestamp:      ts,
 		Finality:       finality,
 	}
+}
+
+// ContractEvent 描述 TronGrid GET /v1/contracts/{addr}/events 返回的单条 Transfer 事件。
+// ContractEvent models a single Transfer event returned by TronGrid's contract events API.
+type ContractEvent struct {
+	// 所在区块高度。
+	// Block number.
+	BlockNumber uint64 `json:"block_number"`
+	// 出块时间戳（毫秒）。
+	// Block timestamp in milliseconds.
+	BlockTimestamp int64 `json:"block_timestamp"`
+	// 发出事件的合约地址（Base58 T...）。
+	// Contract address emitting the event.
+	ContractAddress string `json:"contract_address"`
+	// 交易内事件序号。
+	// Event index within the transaction.
+	EventIndex int `json:"event_index"`
+	// 事件名（如 Transfer）。
+	// Event name (e.g., Transfer).
+	EventName string `json:"event_name"`
+	// 交易哈希（64 位 hex，无 0x）。
+	// Transaction hash without 0x prefix.
+	TransactionID string `json:"transaction_id"`
+	// 事件解码参数（from / to / value）。
+	// Decoded event fields (from, to, value).
+	Result map[string]any `json:"result"`
+}
+
+// contractEventsResponse 描述 TronGrid 合约事件分页响应外壳。
+// contractEventsResponse wraps paginated results from /v1/contracts/{addr}/events.
+type contractEventsResponse struct {
+	Data []ContractEvent `json:"data"`
+	Meta struct {
+		Fingerprint string `json:"fingerprint"`
+	} `json:"meta"`
+}
+
+// GetContractTransferEvents 按指定合约与区块高度分页拉取 TRC-20 Transfer 事件（通用支持任意 TRC-20 合约，省流量）。
+// GetContractTransferEvents fetches paginated Transfer events for any TRC-20 contract at blockNumber.
+func (c *Client) GetContractTransferEvents(ctx context.Context, contractB58 string, blockNumber uint64) ([]ContractEvent, error) {
+	var all []ContractEvent
+	fingerprint := ""
+	for {
+		path := fmt.Sprintf("/v1/contracts/%s/events?event_name=Transfer&block_number=%d&limit=200",
+			strings.TrimSpace(contractB58), blockNumber)
+		if fingerprint != "" {
+			path += "&fingerprint=" + fingerprint
+		}
+		var page contractEventsResponse
+		if err := c.getJSON(ctx, path, &page); err != nil {
+			return nil, err
+		}
+		all = append(all, page.Data...)
+		if strings.TrimSpace(page.Meta.Fingerprint) == "" || len(page.Data) == 0 {
+			break
+		}
+		fingerprint = strings.TrimSpace(page.Meta.Fingerprint)
+	}
+	return all, nil
+}
+
+// getJSON 发送带限速、可选 API Key 和 429 冷却退避的 JSON GET 请求（供 TronGrid REST 接口使用）。
+// getJSON executes a rate-limited, retried GET request with optional TronGrid API key authentication.
+func (c *Client) getJSON(ctx context.Context, path string, dst any) error {
+	url := c.baseURL + path
+	var lastErr error
+	for attempt := 0; attempt <= c.opts.MaxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := c.waitRateLimit(ctx); err != nil {
+			return err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Accept", "application/json")
+		if c.opts.APIKey != "" {
+			req.Header.Set("TRON-PRO-API-KEY", c.opts.APIKey)
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("%w: tron get %s: %v", coreerrors.ErrRetryable, path, err)
+			if attempt < c.opts.MaxRetries {
+				if sleepErr := sleepBackoff(ctx, c.backoffFor(attempt)); sleepErr != nil {
+					return sleepErr
+				}
+				continue
+			}
+			return lastErr
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = fmt.Errorf("%w: read tron get %s: %v", coreerrors.ErrRetryable, path, readErr)
+			if attempt < c.opts.MaxRetries {
+				if sleepErr := sleepBackoff(ctx, c.backoffFor(attempt)); sleepErr != nil {
+					return sleepErr
+				}
+				continue
+			}
+			return lastErr
+		}
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
+			return fmt.Errorf("%w: tron %s returned HTTP %d", ErrEventsAPINotSupported, path, resp.StatusCode)
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			lastErr = fmt.Errorf("%w: tron %s returned HTTP %d", coreerrors.ErrRetryable, path, resp.StatusCode)
+			if attempt < c.opts.MaxRetries {
+				delay := c.retryDelay(resp.Header.Get("Retry-After"), body, attempt)
+				if sleepErr := sleepBackoff(ctx, delay); sleepErr != nil {
+					return sleepErr
+				}
+				continue
+			}
+			return lastErr
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("tron %s returned HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		if err := json.Unmarshal(body, dst); err != nil {
+			return fmt.Errorf("decode tron %s response: %w", path, err)
+		}
+		return nil
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	return errors.New("tron get request failed")
 }
 
 // postJSON 发送带可选 API Key 和指数退避重试的 JSON POST 请求。

@@ -219,3 +219,104 @@ func TestTRONFullPipelineMock(t *testing.T) {
 		t.Fatalf("unexpected trongrid page: %+v err=%v", page, err)
 	}
 }
+
+// TestTRONScannerContractPushDownAndFallback 验证任意 TRC-20 合约下推 TronGrid 事件接口，以及 404 时自动回退整块扫描。
+// TestTRONScannerContractPushDownAndFallback verifies per-contract TronGrid push-down and automatic 404 fallback.
+func TestTRONScannerContractPushDownAndFallback(t *testing.T) {
+	ctx := context.Background()
+	const (
+		tokHex20   = "4b82f83e55ad8eeaec5068a41465235c02858802"
+		aliceHex20 = "94b5e4e359c1e4be860256c95a3a49976b3ab2b3"
+		bobHex20   = "6ae3171fd5ac6cf13b29b59451ec1b70e471ad53"
+	)
+	tokB58, _ := tronaddr.HexToBase58(tokHex20)
+	aliceB58, _ := tronaddr.HexToBase58(aliceHex20)
+	bobB58, _ := tronaddr.HexToBase58(bobHex20)
+
+	var receiptCalls, eventCalls int
+	var unsupported bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v1/contracts/") && strings.HasSuffix(r.URL.Path, "/events"):
+			eventCalls++
+			if unsupported {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{
+					"block_number":     88,
+					"block_timestamp":  1700000000000,
+					"contract_address": tokB58,
+					"event_index":      0,
+					"event_name":       "Transfer",
+					"transaction_id":   "tx_pushdown_1",
+					"result": map[string]any{
+						"from":  "0x" + aliceHex20,
+						"to":    "0x" + bobHex20,
+						"value": "4000000",
+					},
+				}},
+				"meta": map[string]any{"fingerprint": ""},
+			})
+		case r.URL.Path == "/wallet/gettransactioninfobyblocknum":
+			receiptCalls++
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"id": "tx_fallback_1", "blockNumber": 88, "receipt": map[string]any{"result": "SUCCESS"},
+				"log": []map[string]any{{
+					"address": tokHex20,
+					"topics": []string{
+						trondeco.TopicTRC20Transfer,
+						"000000000000000000000000" + aliceHex20,
+						"000000000000000000000000" + bobHex20,
+					},
+					"data": "0000000000000000000000000000000000000000000000000000000000000009",
+				}},
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cli, err := tronclient.NewClient(srv.URL, tronclient.Options{
+		Network: "tron-nile", MinInterval: -1, MaxRetries: 0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	sc := tronscanner.NewTRONScanner(cli, tronscanner.Options{ChainNetworkID: 2})
+	dec := trondeco.NewTRC20TransferDecoder()
+	plan := model.QueryPlan{
+		FromHeight:    88,
+		ToHeight:      88,
+		FullScan:      false,
+		Contracts:     []string{tokB58},
+		TopicsOrTypes: []string{trondeco.TopicTRC20Transfer},
+	}
+
+	// 1) 正常支持 TronGrid 事件接口时，必须只走轻量接口，receiptCalls == 0。
+	// 1) When supported, scanner must use contract events API without calling full-block receipts.
+	evs, err := sc.FetchEvents(ctx, plan)
+	if err != nil || len(evs) != 1 || eventCalls != 1 || receiptCalls != 0 {
+		t.Fatalf("expected 1 push-down event with 0 receipt calls, got len=%d evCalls=%d rcCalls=%d err=%v",
+			len(evs), eventCalls, receiptCalls, err)
+	}
+	recs, err := dec.Decode(ctx, &evs[0])
+	if err != nil || len(recs) != 1 || recs[0].Transfer.FromAddress != aliceB58 || recs[0].Transfer.ToAddress != bobB58 ||
+		recs[0].Transfer.TokenAddress != tokB58 || recs[0].Transfer.Amount.Cmp(big.NewInt(4000000)) != 0 {
+		t.Fatalf("unexpected decoded push-down transfer: %+v err=%v", recs, err)
+	}
+
+	// 2) 节点不支持 REST 事件接口（404）时，必须自动平滑回退到整块回执扫描。
+	// 2) On 404 (unsupported REST endpoint), scanner must fall back cleanly to full-block receipts.
+	unsupported = true
+	evs2, err := sc.FetchEvents(ctx, plan)
+	if err != nil || len(evs2) != 1 || receiptCalls != 1 {
+		t.Fatalf("expected automatic fallback to receipts, got len=%d rcCalls=%d err=%v",
+			len(evs2), receiptCalls, err)
+	}
+}

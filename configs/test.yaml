@@ -1,5 +1,17 @@
-# 测试环境配置（Sepolia / Nile / Devnet）；敏感参数仅允许使用 ${ENV_VAR} 占位符
-# Test environment configuration (Sepolia / Nile / Devnet); secrets must use ${ENV_VAR} placeholders only.
+# ==============================================================================
+# 测试环境配置（Sepolia / Nile / Devnet）/ Test Environment Config
+# ==============================================================================
+# 使用方式 / How to Use:
+#   1. 环境变量文件：.env（参考 .env.example；严禁提交真实密钥到 Git）
+#   2. 对应数据库：multi_chain_indexer（端口 15432，留空 DSN 自动退回内存试跑）
+#   3. 一键启动前后端：./scripts/start-test.sh（或仅 API/回填：./scripts/start-test.sh --mode=api）
+#   4. 访问地址：前端 http://localhost:5173/  |  后端 API http://127.0.0.1:18080
+#   5. TRON 省流量说明：
+#      - 若只需要监听少数 TRC-20 合约（1~5 个，如 USDT / USDC / 自定义币），
+#        将 nile_trc20_all 设为 false、nile_usdt_only 设为 true，会自动下推轻量
+#        TronGrid /v1/contracts/{addr}/events 接口，跳过整块回执！
+#   6. start_block 规则（ETH / TRON 通用）：仅在 indexer_cursor 无游标时生效；已有游标重启永远从 cursor+1 续追。
+# ==============================================================================
 
 # 运行环境标识（必须为 test 或 production，且需与 APP_ENV 一致）
 # Runtime environment identifier (must be test or production, and match APP_ENV if set).
@@ -255,6 +267,24 @@ chains:
         # Initial start height (first run with no cursor only; 0 starts from the latest solidified safe head).
         start_block: 0
         enabled: true
+
+      # 示例任务：按合约精准监听（支持任意 TRC-20 合约，不止 USDT！）
+      # 当 contracts 为 1~5 个时，TRONScanner 自动下推 TronGrid 轻量接口
+      # GET /v1/contracts/{contract}/events?event_name=Transfer&block_number=...，
+      # 跳过无关合约回执；超过 5 个合约或节点不支持时自动回退整块扫描。
+      # Example: contract-scoped TRC-20 indexing (supports ANY TRC-20 contract, not just USDT).
+      # 1-5 contracts automatically push down to TronGrid's /v1/contracts/{addr}/events API.
+      - task_key: nile_usdt_only
+        decoder: trc20_transfer
+        decoder_version: v1
+        scope: contract
+        scope_params:
+          contracts:
+            # Nile 测试网 USDT（可替换为任意 TRC-20 合约地址，最多 5 个走轻量下推）
+            # Nile testnet USDT (replace with any TRC-20 contract address).
+            - TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf
+        start_block: 0
+        enabled: false
 
   # Phase 3 预留：Solana Devnet 测试网
   # Phase 3 reserved: Solana Devnet testnet.
