@@ -346,20 +346,21 @@ func setupOneChain(
 
 	// 将数据库分配的真实 chain_network.id 绑定到对应扫描器。
 	// Bind the persisted chain_network.id onto the family-specific scanner.
-	if target.Adapter == model.ChainTypeEVM {
+	switch target.Adapter {
+	case model.ChainTypeEVM:
 		sc := evmscanner.NewEVMScanner(adapter.(*evmclient.FailoverClient), evmscanner.Options{
 			ChainNetworkID:  netID,
 			HeaderBatchSize: target.HeaderBatchSize,
 		})
 		blockScanner, eventScanner = sc, sc
 		rpcBackfill = newEVMRPCHistoryAdapter(adapter.(*evmclient.FailoverClient), sc)
-	} else if target.Adapter == model.ChainTypeTRON {
+	case model.ChainTypeTRON:
 		sc := tronscanner.NewTRONScanner(adapter.(*tronclient.Client), tronscanner.Options{
 			ChainNetworkID: netID,
 		})
 		blockScanner, eventScanner = sc, sc
 		rpcBackfill = newTRONRPCHistoryAdapter(adapter.(*tronclient.Client), sc)
-	} else if target.Adapter == model.ChainTypeSolana {
+	case model.ChainTypeSolana:
 		solAdapter := adapter.(*solclient.Client)
 		fin := model.FinalityConfirmed
 		if solAdapter.Commitment() == solclient.CommitmentFinalized {
