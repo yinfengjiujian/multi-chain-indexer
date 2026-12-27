@@ -26,13 +26,23 @@ const addressesText = ref('')
 const fromHeight = ref('0')
 const toHeight = ref('0')
 const isTRON = computed(() => cfg.value?.chainType === 'tron')
-const activeMode = computed<'alchemy' | 'trongrid'>(() => (isTRON.value ? 'trongrid' : 'alchemy'))
+const isSolana = computed(() => cfg.value?.chainType === 'solana')
+const activeMode = computed<'alchemy' | 'trongrid' | 'helius'>(() => {
+  if (isTRON.value) return 'trongrid'
+  if (isSolana.value) return 'helius'
+  return 'alchemy'
+})
 const providerReady = computed(() => {
   if (!cfg.value) return false
   if (isTRON.value) return Boolean(cfg.value.providers?.includes('trongrid'))
+  if (isSolana.value) return Boolean(cfg.value.providers?.includes('helius'))
   return Boolean(cfg.value.alchemyReady || cfg.value.providers?.includes('alchemy'))
 })
-const providerTitle = computed(() => (isTRON.value ? 'TronGrid' : 'Alchemy'))
+const providerTitle = computed(() => {
+  if (isTRON.value) return 'TronGrid'
+  if (isSolana.value) return 'Helius'
+  return 'Alchemy'
+})
 const taskKey = ref('backfill_alchemy')
 const catExternal = ref(true)
 const catInternal = ref(true)
@@ -40,6 +50,8 @@ const catERC20 = ref(true)
 const catERC721 = ref(true)
 const catTRX = ref(true)
 const catTRC20 = ref(true)
+const catSOL = ref(true)
+const catSPL = ref(true)
 
 const jobs = ref<BackfillJob[]>([])
 const loading = ref(false)
@@ -62,9 +74,10 @@ async function loadData() {
     const cfgRes = await fetchBackfillConfig()
     const prevChain = cfg.value?.chainType
     cfg.value = cfgRes
-    const mode: 'alchemy' | 'trongrid' = cfgRes.chainType === 'tron' ? 'trongrid' : 'alchemy'
+    const mode: 'alchemy' | 'trongrid' | 'helius' =
+      cfgRes.chainType === 'tron' ? 'trongrid' : cfgRes.chainType === 'solana' ? 'helius' : 'alchemy'
     if (prevChain !== cfgRes.chainType) {
-      taskKey.value = mode === 'trongrid' ? 'backfill_trongrid' : 'backfill_alchemy'
+      taskKey.value = `backfill_${mode}`
     }
     const [jobRes, waRes] = await Promise.all([
       fetchBackfillJobs(mode),
@@ -102,6 +115,9 @@ async function handleSubmit() {
   if (isTRON.value) {
     if (catTRX.value) categories.push('trx')
     if (catTRC20.value) categories.push('trc20')
+  } else if (isSolana.value) {
+    if (catSOL.value) categories.push('sol')
+    if (catSPL.value) categories.push('spl')
   } else {
     if (catExternal.value) categories.push('external')
     if (catInternal.value) categories.push('internal')
@@ -118,7 +134,7 @@ async function handleSubmit() {
   try {
     await createBackfillJob({
       mode: activeMode.value,
-      taskKey: taskKey.value.trim() || (isTRON.value ? 'backfill_trongrid' : 'backfill_alchemy'),
+      taskKey: taskKey.value.trim() || `backfill_${activeMode.value}`,
       addresses,
       categories,
       fromHeight: Number(fromHeight.value || 0),
@@ -163,7 +179,7 @@ onMounted(() => {
 <template>
   <section class="card" style="padding: 14px 18px; margin-bottom: 14px; font-size: 13px; line-height: 1.6">
     <div class="panel-head" style="margin-bottom: 4px">
-      <strong>方案二说明 · {{ providerTitle }} 精准全历史回填（<code>{{ isTRON ? 'TronGrid REST v1' : 'alchemy_getAssetTransfers' }}</code>）</strong>
+      <strong>方案二说明 · {{ providerTitle }} 精准全历史回填（<code>{{ isTRON ? 'TronGrid REST v1' : isSolana ? 'Helius Enhanced Tx' : 'alchemy_getAssetTransfers' }}</code>）</strong>
       <StatusBadge :variant="providerReady ? 'ok' : 'err'" dot>
         {{ providerReady ? `${providerTitle} API 已就绪` : `未配置 ${providerTitle} 节点` }}
       </StatusBadge>
@@ -171,6 +187,12 @@ onMounted(() => {
     <div style="color: var(--muted)">
       <template v-if="isTRON">
         适用于拉取波场地址<strong>历史 TRC-20 与原生 TRX 转账</strong>，后台自动按 <strong>from / to 双向分页 + 限速</strong> 并补齐真实区块高度，<strong>绝不触碰主游标 indexer_cursor</strong>。
+      </template>
+      <template v-else-if="isSolana">
+        适用于拉取 Solana 地址<strong>历史 SPL Token 与原生 SOL 转账</strong>，后台自动按 <strong>before 签名分页</strong> 回填，<strong>绝不触碰主游标 indexer_cursor</strong>。
+        <span v-if="cfg && !providerReady">
+          请先在 <code>.env</code> 配置 <code>HELIUS_DEVNET_API_KEY</code> 或 <code>HELIUS_MAINNET_API_KEY</code> 后重启服务。
+        </span>
       </template>
       <template v-else>
         适用于拉取老地址<strong>从创世块（0）至今的全部历史交易</strong>（含外层原生 ETH、合约内部转账 Internal Tx、ERC-20 与 ERC-721），后台自动按 <strong>from / to 双向分页 + 限速（~1.5 req/s）</strong> 并补拉真实规范区块头，<strong>绝不触碰主游标 indexer_cursor</strong>。
@@ -224,6 +246,10 @@ onMounted(() => {
       <div v-if="isTRON" class="cell-inline" style="gap: 16px; font-size: 13px">
         <label class="toggle"><input v-model="catTRX" type="checkbox" /> trx（原生 TRX）</label>
         <label class="toggle"><input v-model="catTRC20" type="checkbox" /> trc20</label>
+      </div>
+      <div v-else-if="isSolana" class="cell-inline" style="gap: 16px; font-size: 13px">
+        <label class="toggle"><input v-model="catSOL" type="checkbox" /> sol（原生 SOL）</label>
+        <label class="toggle"><input v-model="catSPL" type="checkbox" /> spl</label>
       </div>
       <div v-else class="cell-inline" style="gap: 16px; font-size: 13px">
         <label class="toggle"><input v-model="catExternal" type="checkbox" /> external（原生 ETH）</label>

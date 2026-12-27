@@ -268,7 +268,7 @@ export async function fetchBackfillConfig(): Promise<BackfillConfig> {
 // fetchBackfillJobs 按模式与状态查询历史回填任务列表。
 // fetchBackfillJobs calls GET /api/v1/backfill-jobs.
 export async function fetchBackfillJobs(
-  mode: 'rpc_range' | 'alchemy' | 'trongrid',
+  mode: 'rpc_range' | 'alchemy' | 'trongrid' | 'helius',
   status = '',
 ): Promise<{ items: BackfillJob[]; count: number }> {
   const params = new URLSearchParams({ mode, limit: '50' })
@@ -281,7 +281,7 @@ export async function fetchBackfillJobs(
 // createBackfillJob 创建一条新的历史回填任务。
 // createBackfillJob calls POST /api/v1/backfill-jobs.
 export async function createBackfillJob(payload: {
-  mode: 'rpc_range' | 'alchemy' | 'trongrid'
+  mode: 'rpc_range' | 'alchemy' | 'trongrid' | 'helius'
   taskKey?: string
   addresses: string[]
   categories: string[]

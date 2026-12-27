@@ -4,6 +4,8 @@ export const ETHERSCAN_SEPOLIA_BASE = 'https://sepolia.etherscan.io'
 // explorerName returns the human-readable block explorer label for the active network.
 export function explorerName(network?: string): string {
   const n = (network || '').toLowerCase()
+  if (n.includes('solana-devnet')) return 'Solscan Devnet'
+  if (n.includes('solana')) return 'Solscan'
   if (n.includes('tron-nile')) return 'Nile TronScan'
   if (n.includes('tron')) return 'TronScan'
   if (n.includes('mainnet')) return 'Etherscan'
@@ -17,10 +19,12 @@ export function shortHash(val: string, head = 8, tail = 6): string {
   return `${val.slice(0, head)}...${val.slice(-tail)}`
 }
 
-// txExplorerUrl 按当前网络返回对应的区块浏览器交易详情链接（兼容 EVM 与 TRON）。
-// txExplorerUrl builds a network-aware transaction explorer URL for EVM and TRON.
+// txExplorerUrl 按当前网络返回对应的区块浏览器交易详情链接（兼容 EVM、TRON 与 Solana）。
+// txExplorerUrl builds a network-aware transaction explorer URL for EVM, TRON, and Solana.
 export function txExplorerUrl(hash: string, network?: string): string {
   const n = (network || '').toLowerCase()
+  if (n.includes('solana-devnet')) return `https://solscan.io/tx/${hash}?cluster=devnet`
+  if (n.includes('solana')) return `https://solscan.io/tx/${hash}`
   if (n.includes('tron-nile')) return `https://nile.tronscan.org/#/transaction/${hash}`
   if (n.includes('tron')) return `https://tronscan.org/#/transaction/${hash}`
   if (n.includes('mainnet')) return `https://etherscan.io/tx/${hash}`
@@ -28,9 +32,11 @@ export function txExplorerUrl(hash: string, network?: string): string {
 }
 
 // addressExplorerUrl 按当前网络返回对应的区块浏览器地址详情链接。
-// addressExplorerUrl builds a network-aware address explorer URL for EVM and TRON.
+// addressExplorerUrl builds a network-aware address explorer URL for EVM, TRON, and Solana.
 export function addressExplorerUrl(addr: string, network?: string): string {
   const n = (network || '').toLowerCase()
+  if (n.includes('solana-devnet')) return `https://solscan.io/account/${addr}?cluster=devnet`
+  if (n.includes('solana')) return `https://solscan.io/account/${addr}`
   if (n.includes('tron-nile')) return `https://nile.tronscan.org/#/address/${addr}`
   if (n.includes('tron')) return `https://tronscan.org/#/address/${addr}`
   if (n.includes('mainnet')) return `https://etherscan.io/address/${addr}`
@@ -38,9 +44,11 @@ export function addressExplorerUrl(addr: string, network?: string): string {
 }
 
 // blockExplorerUrl 按当前网络返回对应的区块浏览器区块详情链接。
-// blockExplorerUrl builds a network-aware block explorer URL for EVM and TRON.
+// blockExplorerUrl builds a network-aware block explorer URL for EVM, TRON, and Solana.
 export function blockExplorerUrl(height: number, network?: string): string {
   const n = (network || '').toLowerCase()
+  if (n.includes('solana-devnet')) return `https://solscan.io/block/${height}?cluster=devnet`
+  if (n.includes('solana')) return `https://solscan.io/block/${height}`
   if (n.includes('tron-nile')) return `https://nile.tronscan.org/#/block/${height}`
   if (n.includes('tron')) return `https://tronscan.org/#/block/${height}`
   if (n.includes('mainnet')) return `https://etherscan.io/block/${height}`

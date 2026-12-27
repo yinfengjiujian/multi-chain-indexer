@@ -37,10 +37,12 @@ Just like payment details exist inside Stripe/PayPal yet businesses still sync t
   - `internal/webhook/`: HMAC-SHA256 signing (`X-Indexer-Signature`), exponential backoff dispatcher, and DB-backed retry worker wired into graceful shutdown.
   - `internal/observability/{logging,metrics}`: `slog` text/json logger with URL redaction and zero-dependency Prometheus `/metrics` (including `indexer_rpc_failovers_total` and `indexer_sync_gaps_total`).
   - `internal/api`: Stdlib `net/http` server exposing `/healthz`, `/metrics`, HMAC-SHA256 login (`/api/v1/auth/*`), query endpoints (`/api/v1/{chains,status,tasks,transfers}`), admin CRUD (`/api/v1/{watched-addresses,webhooks,webhook-deliveries,failed-events}`), dual-mode backfill routes (`/api/v1/{backfill-config,backfill-jobs}`), and sync gap routes (`/api/v1/sync-gaps`).
-  - `web/`: Modular **Vue 3 + `vue-router` + TypeScript + `viem`** admin console (11 views: login, overview, transfers, tasks, watched addresses, **RPC backfill**, **API backfill (Alchemy / TronGrid)**, webhooks, DLQ, **sync gaps**, and MetaMask wallet demo, with a dark-theme global chain switcher).
+  - `web/`: Modular **Vue 3 + `vue-router` + TypeScript + `viem`** admin console (11 views: login, overview, transfers, tasks, watched addresses, **RPC backfill**, **API backfill (Alchemy / TronGrid / Helius)**, webhooks, DLQ, **sync gaps**, and MetaMask wallet demo, with a dark-theme global chain switcher and Etherscan / TronScan / Solscan explorer links).
 - **Phase 2 (TRON Nile & Mainnet Adapter) implemented & verified live alongside Ethereum**:
   - `internal/chains/tron/{address,client,finality,decoder,planner,scanner,tokenmeta,trongrid}`: stdlib Base58Check codec preserving casing, HTTP JSON-API client (genesis anti-mixup Nile `0xcd8690dc` / Mainnet `0x2b6653dc`, solidified head, `MinInterval` pacing, `429 Retry-After` & `suspended for N s` backoff, optional `TRON-PRO-API-KEY`), **automatic per-contract TronGrid `/v1/contracts/{addr}/events` push-down for 1–5 arbitrary TRC-20 contracts (with automatic 404 fallback)**, bounded `recentBlocks` cache, `tron/trc20_transfer@v1` & `tron/native_transfer@v1` decoders, failed-tx filtering, shared `tokenmeta.Worker` enrichment (`TRX/6` & `TRC-20`, classified as `ERC20`/`TRC20`/`SPL`), and `trongrid` `HistoryProvider` plugin.
-- **Scaffolded for Later Phases**: `internal/engine/finality`, `api/{handler,router}`, and `chains/solana` (Phase 3).
+- **Phase 3 (Solana Devnet Adapter) implemented & verified live on Devnet**:
+  - `internal/chains/solana/{client,finality,planner,scanner,decoder,helius}`: stdlib JSON-RPC 2.0 client (`getGenesisHash` anti-mixup check, `confirmed`/`finalized` commitment, skipped-slot `-32007`/`-32009` handling, `maxSupportedTransactionVersion: 1` for v1 transactions, `MinInterval` pacing & `429` retries), `recentBlocks` cache, outer + CPI inner instruction extraction (`system` / `spl-token` / `spl-token-2022`), strict `meta.err != nil` failure filtering, case-sensitive Base58 (`token_type='SPL'`, `NATIVE -> SOL / 9`), and `helius` history provider plugin. Frontend updated with Solscan links and Helius backfill toggle.
+- **Scaffolded for Later Phases**: `internal/engine/finality` and `api/{handler,router}`.
 
 ---
 
@@ -77,7 +79,7 @@ multi-chain-indexer/
 │   ├── chains/
 │   │   ├── evm/{client,planner,scanner,decoder,mapper,finality,tokenmeta,blocktime,alchemy}/
 │   │   ├── tron/                # address / client / finality / decoder / planner / scanner / trongrid
-│   │   └── solana/              # [reserved] Phase 3
+│   │   └── solana/              # client / finality / planner / scanner / decoder / helius (Devnet verified)
 │   ├── storage/{postgres,memory}/
 │   ├── api/                     # server.go + auth.go + admin.go + backfill.go + middleware/
 │   ├── webhook/                 # HMAC-SHA256 signed webhook dispatcher & DB-backed worker

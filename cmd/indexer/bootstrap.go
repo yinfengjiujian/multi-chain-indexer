@@ -203,7 +203,12 @@ func setupChains(
 	return setup, nil
 }
 
-// setupOneChain 按适配器家族（EVM / TRON）完成单链建连、防混库校验、回填挂载、建议锁与 Worker 装配。
+// setupOneChain 按适配器家族（EVM / TRON / Solana）完成单链初始化，共分 10 步：
+// 1. 汇总主备 RPC URL；2. 按链创建客户端与策略组件；3. 注册退出清理回调；
+// 4. 强校验网络身份防混库；5. 登记 chain_network 与 indexer_task；
+// 6. 将真实 chain_network.id 绑回扫描器；7. 注册到 HTTP API 多链列表；
+// 8. 抢占回填专用锁并挂载独立回填 Worker；9. 抢占实时主扫描锁并装配 Ingestor/Scheduler；
+// 10. 挂载 tokenmeta / 热加载 / Webhook 等后台辅助任务。
 // setupOneChain dispatches per-family initialization for one enabled chain and attaches shared lock/backfill/worker wiring.
 func setupOneChain(
 	ctx context.Context,
@@ -216,6 +221,8 @@ func setupOneChain(
 	met *metrics.Registry,
 	setup *chainSetup,
 ) error {
+	// 第 1 步：合并去重主节点 rpc_url 与备用节点 rpc_urls，打印脱敏后的启动日志（绝不打印完整密钥 URL）。
+	// Step 1: Merge and deduplicate primary/backup RPC URLs and log a redacted initialization line.
 	rpcURLs := target.EffectiveRPCURLs()
 	target.RPCURL = rpcURLs[0]
 	logger.Info("initializing chain worker",
@@ -228,6 +235,8 @@ func setupOneChain(
 		"tasks", len(target.Tasks),
 	)
 
+	// 声明各链适配器共用的抽象接口变量，后续按 EVM / TRON / Solana 分支装配。
+	// Declare family-agnostic interface slots populated by the switch below.
 	var (
 		adapter      ports.ChainAdapter
 		blockScanner ports.BlockScanner
@@ -239,8 +248,12 @@ func setupOneChain(
 		providers    *backfill.HistoryProviderRegistry
 	)
 
+	// 第 2 步：按适配器家族（evm / tron / solana）创建 RPC 客户端、扫描器、规划器、最终性策略与历史回填插件。
+	// Step 2: Construct per-family RPC client, scanner, planner, finality policy, and history providers.
 	switch target.Adapter {
 	case model.ChainTypeEVM:
+		// EVM：启用主备多节点 FailoverClient（遇 4444 历史裁剪、-32701、限流或超时自动切换备节点）。
+		// EVM: Dial a multi-endpoint FailoverClient with retry backoff and cooldown-based failover.
 		evmAdapter, err := evmclient.DialFailover(ctx, rpcURLs, evmclient.Options{
 			Network:    target.Key,
 			RPCTimeout: target.RPCTimeout,
@@ -279,6 +292,8 @@ func setupOneChain(
 		rpcBackfill = newEVMRPCHistoryAdapter(evmAdapter, sc)
 		providers = buildHistoryProviders(target.Key, target.RPCTimeout)
 	case model.ChainTypeTRON:
+		// TRON：读取网络专属 API Key，构建带 MinInterval 节流和 "suspended for N s" 冷却退避的 HTTP 客户端，并挂载 TronGrid 回填插件。
+		// TRON: Resolve per-network API key, build paced HTTP client, and attach TronGrid backfill provider.
 		apiKey := resolveTRONAPIKey(target.Key)
 		tronAdapter, err := tronclient.NewClient(target.RPCURL, tronclient.Options{
 			Network:    target.Key,
@@ -302,6 +317,8 @@ func setupOneChain(
 		rpcBackfill = newTRONRPCHistoryAdapter(tronAdapter, sc)
 		providers = buildTRONHistoryProviders(target.RPCURL, apiKey, target.RPCTimeout, tronAdapter)
 	case model.ChainTypeSolana:
+		// Solana：按 confirmed/finalized 确认级别构建 JSON-RPC 客户端（兼容跳块与 v1 交易），并按需挂载 Helius 回填插件。
+		// Solana: Build JSON-RPC client supporting skipped slots and tx v1, plus optional Helius backfill provider.
 		solAdapter, err := solclient.NewClient(target.RPCURL, solclient.Options{
 			Network:    target.Key,
 			Commitment: target.Commitment,
@@ -330,12 +347,18 @@ func setupOneChain(
 	default:
 		return errors.New("unsupported adapter: " + string(target.Adapter))
 	}
+	// 第 3 步：登记 RPC 连接关闭回调到 closers 栈（进程退出或后续步骤报错时按逆序释放资源）。
+	// Step 3: Register adapter cleanup callback to run in LIFO order on error or shutdown.
 	setup.closers = append(setup.closers, func() { _ = adapter.Close() })
 
+	// 第 4 步：启动防混库强校验（向节点查 EVM chainId / TRON 创世末 8 位 / Solana genesisHash，与配置 expected_chain_id 比对，不符立即阻断启动）。
+	// Step 4: Verify live RPC network identity against expected_chain_id to prevent cross-network corruption.
 	ident, err := app.VerifyNetworkIdentity(ctx, adapter, target.ExpectedChainID, "")
 	if err != nil {
 		return err
 	}
+	// 第 5 步：幂等登记/读取 chain_network.id，并将 YAML 中声明的任务定义同步写入 indexer_task 表。
+	// Step 5: Ensure the chain_network row exists and sync declared tasks into indexer_task.
 	netID, err := st.EnsureNetwork(ctx, ident)
 	if err != nil {
 		return err
@@ -344,8 +367,8 @@ func setupOneChain(
 		return err
 	}
 
-	// 将数据库分配的真实 chain_network.id 绑定到对应扫描器。
-	// Bind the persisted chain_network.id onto the family-specific scanner.
+	// 第 6 步：将数据库分配的真实 chain_network.id 重新绑定到对应扫描器与 RPC 回填适配器（Solana 顺便初始化原生币 SOL/9）。
+	// Step 6: Rebind the persisted chain_network.id onto the family-specific scanner and backfill adapter.
 	switch target.Adapter {
 	case model.ChainTypeEVM:
 		sc := evmscanner.NewEVMScanner(adapter.(*evmclient.FailoverClient), evmscanner.Options{
@@ -382,6 +405,8 @@ func setupOneChain(
 		})
 	}
 
+	// 第 7 步：将该链注册到 HTTP API 多链切换目标列表（第一条链作为不传 ?network= 时的默认链）。
+	// Step 7: Register this network for HTTP API ?network= switching; the first chain becomes the default.
 	if setup.primaryAdapter == nil {
 		setup.primaryAdapter = adapter
 		setup.primaryNetID = netID
@@ -393,8 +418,8 @@ func setupOneChain(
 	})
 	setup.historyProviders[netID] = providers.ListNames()
 
-	// 独立挂接历史回填 Worker（由专用 backfill:<network> 建议锁保护，保证 api 与 indexer 并发时不会双抢同一任务）。
-	// Mount standalone backfill worker guarded by a dedicated backfill:<network> advisory lock across all/indexer/api modes.
+	// 第 8 步：独立挂接历史回填 Worker（由专用 backfill:<network> 建议锁保护，保证 api 与 indexer 并发时不会双抢同一任务）。
+	// Step 8: Mount standalone backfill worker guarded by a dedicated backfill:<network> advisory lock across all/indexer/api modes.
 	mountBackfill := true
 	if pgStore != nil {
 		bfLockKey := backfillLockKey(target.Key)
@@ -414,12 +439,14 @@ func setupOneChain(
 		logger.Info("backfill worker ready", "network", target.Key, "networkID", netID, "mode", mode)
 	}
 
-	// 纯 api 模式仅服务 HTTP 接口与按需历史回填，不启动实时扫块、tokenmeta 或 webhook。
-	// Pure api mode skips live scanning, tokenmeta, and webhook workers to avoid live-scan RPC usage.
+	// 纯 api 模式到此直接返回，只提供 HTTP 查询与按需历史回填，不启动实时扫块、tokenmeta 或 webhook。
+	// Pure api mode returns early here to skip live scanning, tokenmeta, and webhook workers.
 	if mode == app.ModeAPI {
 		return nil
 	}
 
+	// 第 9 步：抢占本链实时主扫描建议锁（mci:<network>），严防两个进程同时写同一条链的游标。
+	// Step 9: Acquire the live-ingest advisory lock (mci:<network>) to prevent duplicate cursor writers.
 	if pgStore != nil {
 		lockKey := networkLockKey(target.Key)
 		lock, err := pgStore.AcquireAdvisoryLock(ctx, lockKey)
@@ -430,6 +457,8 @@ func setupOneChain(
 		logger.Info("acquired advisory lock", "network", target.Key, "lockKey", lockKey)
 	}
 
+	// 根据静态注册表装配本链所有 enabled:true 的任务绑定（Scope + 固定版本 Decoder）。
+	// Build Scope + pinned Decoder bindings for all enabled tasks on this chain.
 	tasks, err := app.BuildTaskBindings(target, regs)
 	if err != nil {
 		return err
@@ -439,6 +468,8 @@ func setupOneChain(
 		return nil
 	}
 
+	// 计算首次无游标启动高度（取启用任务中最小的非零 start_block；全 0 则从最新安全头开始）并构造单链 Ingestor。
+	// Resolve initial start height for cursor-less runs and build the single-chain fan-out Ingestor.
 	startBlock := resolveInitialStartBlock(tasks)
 	ing, err := runner.NewIngestor(adapter, blockScanner, eventScanner, planner, merger, policy, st, tasks, runner.IngestorOptions{
 		ChainNetworkID: netID,
@@ -455,6 +486,8 @@ func setupOneChain(
 		return err
 	}
 
+	// 将 Ingestor 包装为 Scheduler Worker（每条链独立 goroutine 轮询，并接入块数与错误指标回调）。
+	// Register the Ingestor as a Scheduler worker running in its own goroutine with metrics hooks.
 	setup.workers = append(setup.workers, scheduler.Worker{
 		Network:      target.Key,
 		PollInterval: target.PollInterval,
@@ -467,6 +500,8 @@ func setupOneChain(
 		},
 	})
 
+	// 第 10 步：挂载本链后台辅助任务（tokenmeta 代币元数据补全、AddressReloader 监听地址热加载、Webhook 队列投递）。
+	// Step 10: Attach per-chain background helpers (tokenmeta, watched-address reloader, webhook worker).
 	jobs, err := buildChainBackgroundJobs(logger, met, st, pgStore, target, netID, tasks)
 	if err != nil {
 		return err

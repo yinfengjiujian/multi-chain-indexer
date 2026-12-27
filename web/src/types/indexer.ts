@@ -175,7 +175,7 @@ export interface BackfillConfig {
 export interface BackfillJob {
   id: number
   chainNetworkId: number
-  mode: 'rpc_range' | 'alchemy' | 'trongrid' | string
+  mode: 'rpc_range' | 'alchemy' | 'trongrid' | 'helius' | string
   taskKey: string
   addresses: string[]
   categories: string[]
