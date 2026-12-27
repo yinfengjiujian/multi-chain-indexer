@@ -278,6 +278,32 @@ func (m *IngestMemoryStore) ListFailedEvents(_ context.Context, chainNetworkID u
 	return out, nil
 }
 
+// EnqueueFailedEvent 幂等将解码失败的毒丸事件写入内存死信队列。
+// EnqueueFailedEvent idempotently inserts or updates a DLQ entry in memory.
+func (m *IngestMemoryStore) EnqueueFailedEvent(_ context.Context, ev model.FailedEvent) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.failedEvts {
+		cur := &m.failedEvts[i]
+		if cur.ChainNetworkID == ev.ChainNetworkID && cur.TaskKey == ev.TaskKey &&
+			cur.TxHash == ev.TxHash && cur.EventIndex == ev.EventIndex {
+			cur.ErrorMessage = ev.ErrorMessage
+			cur.RetryCount++
+			cur.UpdatedAt = time.Now().UTC()
+			return nil
+		}
+	}
+	ev.ID = int64(len(m.failedEvts) + 1)
+	if ev.Status == "" {
+		ev.Status = "open"
+	}
+	now := time.Now().UTC()
+	ev.CreatedAt = now
+	ev.UpdatedAt = now
+	m.failedEvts = append(m.failedEvts, ev)
+	return nil
+}
+
 // UpdateFailedEventStatus 更新内存死信记录状态。
 // UpdateFailedEventStatus updates status on an in-memory DLQ entry.
 func (m *IngestMemoryStore) UpdateFailedEventStatus(_ context.Context, chainNetworkID uint64, id int64, status string) error {

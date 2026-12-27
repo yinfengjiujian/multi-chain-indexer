@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,6 +11,12 @@ import (
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/ports"
 )
+
+// FailedEventStore 抽象可选的死信队列写入接口（解码单条异常时隔离写入 failed_events，不阻塞整链）。
+// FailedEventStore abstracts optional DLQ persistence for poison-pill decoding failures.
+type FailedEventStore interface {
+	EnqueueFailedEvent(ctx context.Context, ev model.FailedEvent) error
+}
 
 // TaskBinding 表示挂载在单条链网络上的单个已装配任务（独立游标、过滤 Scope 与固定版本 Decoder）。
 // TaskBinding represents a single assembled task attached to a chain network with its own cursor, Scope, and Decoder.
@@ -58,6 +65,12 @@ type IngestorOptions struct {
 	// 登记缺口后的指标回调函数（可选）。
 	// Optional callback invoked whenever a sync gap is recorded.
 	OnGapRecorded func(fromHeight, toHeight uint64, err error)
+	// 可选死信队列存储（设置后，单条解码失败会被隔离写入 failed_events 而不阻塞整链）。
+	// Optional DLQ store isolating single-event decode failures without halting the chain.
+	FailedEventStore FailedEventStore
+	// 单条解码失败写入死信队列后的指标回调函数（可选）。
+	// Optional metrics callback invoked when a decode error is isolated to DLQ.
+	OnDecodeError func(taskKey string, err error)
 }
 
 // Ingestor 按「链网络」单实例运行：合并多任务 QueryPlan、每块仅拉一次 RPC，并在内存扇出给所有任务后原子提交。
@@ -298,6 +311,36 @@ func (ing *Ingestor) SyncOnce(ctx context.Context) (uint64, error) {
 			// Pass matched events to the task's pinned-version Decoder.
 			decoded, err := task.Decoder.Decode(ctx, ev)
 			if err != nil {
+				// 若启用了死信队列（FailedEventStore），将毒丸事件隔离写入 failed_events 并继续处理剩余事件。
+				// When DLQ isolation is enabled, persist the poison-pill event and continue processing the batch.
+				if ing.opts.FailedEventStore != nil {
+					rawSnap, _ := json.Marshal(ev)
+					if dlqErr := ing.opts.FailedEventStore.EnqueueFailedEvent(ctx, model.FailedEvent{
+						ChainNetworkID: ing.opts.ChainNetworkID,
+						TaskKey:        task.TaskKey,
+						BlockNumber:    ev.BlockHeight,
+						TxHash:         ev.TxHash,
+						EventIndex:     ev.EventIndex,
+						DecoderName:    task.Decoder.Name(),
+						DecoderVersion: task.Decoder.Version(),
+						ErrorMessage:   err.Error(),
+						RawPayload:     string(rawSnap),
+						Status:         "open",
+					}); dlqErr != nil {
+						return 0, fmt.Errorf("enqueue dlq for task %q event %s#%s: %w", task.TaskKey, ev.TxHash, ev.EventIndex, dlqErr)
+					}
+					if ing.opts.OnDecodeError != nil {
+						ing.opts.OnDecodeError(task.TaskKey, err)
+					}
+					ing.log.Warn("isolated failed decode event to DLQ",
+						"networkID", ing.opts.ChainNetworkID,
+						"taskKey", task.TaskKey,
+						"txHash", ev.TxHash,
+						"eventIndex", ev.EventIndex,
+						"err", err,
+					)
+					continue
+				}
 				return 0, fmt.Errorf("task %q decode event %s#%s: %w", task.TaskKey, ev.TxHash, ev.EventIndex, err)
 			}
 			// Go 的 append(a, b...) 类似 Java 的 list.addAll(decoded)。

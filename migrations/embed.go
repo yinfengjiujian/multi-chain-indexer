@@ -1,9 +1,16 @@
 package migrations
 
-import _ "embed"
+import "embed"
 
-// CoreV2SQL 保存多链公共核心表幂等建表 SQL，供 IngestPostgresStore 启动时自动执行。
-// CoreV2SQL holds the idempotent multi-chain core schema SQL executed by IngestPostgresStore on startup.
+// Files 通过 embed.FS 自动打包 migrations 目录下全部 *.sql 文件；
+// 以后新增 006_xxx.sql 等版本脚本无需再改动任何 Go 代码。
+// Files embeds all *.sql migration scripts under migrations/ so new scripts require zero Go code changes.
+//
+//go:embed *.sql
+var Files embed.FS
+
+// CoreV2SQL 保存多链公共核心表幂等建表 SQL（保留兼容导出）。
+// CoreV2SQL holds the idempotent multi-chain core schema SQL (kept exported for compatibility).
 //
 //go:embed 001_init_core.sql
 var CoreV2SQL string

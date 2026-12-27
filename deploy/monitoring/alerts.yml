@@ -1,0 +1,60 @@
+# Prometheus 告警规则模板（直接对接 multi-chain-indexer 的 GET /metrics）
+# Prometheus alert rules for multi-chain-indexer (/metrics endpoint)
+groups:
+  - name: multi-chain-indexer
+    interval: 30s
+    rules:
+      # 1. 索引器进程失联或 /metrics 不可达
+      # 1. Indexer process down or /metrics unreachable
+      - alert: IndexerDown
+        expr: indexer_up == 0 or up{job="multi-chain-indexer"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "多链索引服务已停止或无法采集指标"
+          description: "实例 {{ $labels.instance }} 连续 1 分钟不可用，请立即检查进程日志与数据库建议锁。"
+
+      # 2. 同步错误激增（可能是 RPC 限流、429 冷却、网络中断或深 Reorg 停机）
+      # 2. Burst of sync errors (RPC throttling, outages, or ErrReorgTooDeep halt)
+      - alert: IndexerSyncErrorsBurst
+        expr: increase(indexer_sync_errors_total[5m]) >= 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "索引同步 5 分钟内报错 >= 5 次"
+          description: "请排查 RPC 节点限流（429）、历史裁剪（4444）或日志中是否出现 ErrReorgTooDeep。"
+
+      # 3. 5 分钟内没有任何新区块入库（停滞告警，仅适用于出块频率 <= 1 分钟的链）
+      # 3. No new blocks ingested over 10m (stalled indexer detection)
+      - alert: IndexerStalled
+        expr: increase(indexer_blocks_ingested_total[10m]) == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "索引器连续 10 分钟无新区块入库"
+          description: "实例 {{ $labels.instance }} 可能因 Reorg 安全阀熔断、节点卡死或 DB 连接异常停滞。"
+
+      # 4. 出现新的同步缺口（如 EIP-4444 历史裁剪区间），需要人工或归档节点补齐
+      # 4. New sync gap recorded (e.g., EIP-4444 pruned history)
+      - alert: IndexerSyncGapDetected
+        expr: increase(indexer_sync_gaps_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "检测到新的区块同步缺口（sync_gap）"
+          description: "请登录管理后台 /sync-gaps 页面查看缺口高度区间，并在接入归档节点后执行补历史。"
+
+      # 5. RPC 主备故障切换频繁（主节点不稳定或额度耗尽）
+      # 5. Frequent RPC endpoint failovers
+      - alert: IndexerHighRPCFailoverRate
+        expr: increase(indexer_rpc_failovers_total[15m]) >= 3
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RPC 主备节点 15 分钟内切换 >= 3 次"
+          description: "主节点可能接近额度上限或响应超时，请检查节点账单与健康状况。"

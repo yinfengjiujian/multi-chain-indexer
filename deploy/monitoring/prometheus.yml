@@ -1,0 +1,15 @@
+# Prometheus 抓取配置示例（根据环境将目标端口改为 :18080 测试 或 :28080 生产）
+# Sample Prometheus scrape config (use :18080 for test or :28080 for production)
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: multi-chain-indexer
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - "127.0.0.1:28080"

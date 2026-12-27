@@ -481,6 +481,10 @@ func setupOneChain(
 		OnGapRecorded: func(uint64, uint64, error) {
 			met.AddCounter("indexer_sync_gaps_total", 1)
 		},
+		FailedEventStore: st,
+		OnDecodeError: func(string, error) {
+			met.AddCounter("indexer_decode_errors_total", 1)
+		},
 	})
 	if err != nil {
 		return err

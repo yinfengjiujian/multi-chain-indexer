@@ -8,6 +8,7 @@ import (
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/config"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/ports"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/runner"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/scope"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/storage/postgres"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/webhook"
@@ -20,6 +21,7 @@ type networkStore interface {
 	ports.QueryStore
 	ports.BackfillStore
 	ports.GapStore
+	runner.FailedEventStore
 	tokenmeta.TokenMetaStore
 	EnsureNetwork(ctx context.Context, ident model.NetworkIdentity) (uint64, error)
 	SyncTasks(ctx context.Context, chainNetworkID uint64, tasks []model.TaskSpec) error

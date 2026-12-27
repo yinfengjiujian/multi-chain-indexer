@@ -42,27 +42,53 @@ func NewIngestPostgresStore(ctx context.Context, dsn string) (*IngestPostgresSto
 		pool.Close()
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
-	if _, err := pool.Exec(ctx, migrations.CoreV2SQL); err != nil {
+	if _, err := migrations.ApplyAll(ctx, pgMigrationExecutor{pool: pool}); err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("apply v2 core migration: %w", err)
-	}
-	if _, err := pool.Exec(ctx, migrations.PlatformV2SQL); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("apply v2 platform migration: %w", err)
-	}
-	if _, err := pool.Exec(ctx, migrations.BackfillV2SQL); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("apply v2 backfill migration: %w", err)
-	}
-	if _, err := pool.Exec(ctx, migrations.SyncGapV2SQL); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("apply v2 sync_gap migration: %w", err)
-	}
-	if _, err := pool.Exec(ctx, migrations.TransferGlobalUniqueV2SQL); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("apply v2 transfer global unique migration: %w", err)
+		return nil, fmt.Errorf("apply versioned migrations: %w", err)
 	}
 	return &IngestPostgresStore{pool: pool}, nil
+}
+
+// pgMigrationExecutor 将 pgxpool.Pool 适配为 migrations.Executor（基于 schema_migrations 版本表）。
+// pgMigrationExecutor adapts pgxpool.Pool to migrations.Executor backed by schema_migrations.
+type pgMigrationExecutor struct {
+	pool *pgxpool.Pool
+}
+
+// Exec 执行单条迁移 DDL SQL。
+// Exec runs a migration SQL statement against PostgreSQL.
+func (e pgMigrationExecutor) Exec(ctx context.Context, sql string) error {
+	_, err := e.pool.Exec(ctx, sql)
+	return err
+}
+
+// AppliedVersions 查询已执行完成的迁移脚本文件名集合。
+// AppliedVersions returns the set of already-applied migration filenames.
+func (e pgMigrationExecutor) AppliedVersions(ctx context.Context) (map[string]bool, error) {
+	rows, err := e.pool.Query(ctx, `SELECT version FROM schema_migrations`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		out[v] = true
+	}
+	return out, rows.Err()
+}
+
+// MarkApplied 幂等登记已执行完成的迁移版本。
+// MarkApplied records an applied migration version idempotently.
+func (e pgMigrationExecutor) MarkApplied(ctx context.Context, version string) error {
+	_, err := e.pool.Exec(ctx,
+		`INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT (version) DO NOTHING`,
+		version,
+	)
+	return err
 }
 
 // EnsureNetwork 注册或校验 chain_network 记录；若已存在但 chain_id 或 genesis_hash 冲突则报错阻断启动。

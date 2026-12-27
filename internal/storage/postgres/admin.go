@@ -351,6 +351,28 @@ func (p *IngestPostgresStore) ListFailedEvents(ctx context.Context, chainNetwork
 	return out, rows.Err()
 }
 
+// EnqueueFailedEvent 幂等将解码失败的毒丸事件写入 failed_events 死信队列。
+// EnqueueFailedEvent idempotently persists a poison-pill decoding failure into failed_events.
+func (p *IngestPostgresStore) EnqueueFailedEvent(ctx context.Context, ev model.FailedEvent) error {
+	raw := strings.TrimSpace(ev.RawPayload)
+	if raw == "" {
+		raw = "{}"
+	}
+	_, err := p.pool.Exec(ctx,
+		`INSERT INTO failed_events
+		 (chain_network_id, task_key, block_number, tx_hash, event_index, decoder_name, decoder_version, error_message, raw_payload, status, updated_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,'open',NOW())
+		 ON CONFLICT (chain_network_id, task_key, tx_hash, event_index) DO UPDATE
+		 SET error_message = EXCLUDED.error_message,
+		     retry_count = failed_events.retry_count + 1,
+		     updated_at = NOW()`,
+		int64(ev.ChainNetworkID), ev.TaskKey, int64(ev.BlockNumber),
+		ev.TxHash, ev.EventIndex, ev.DecoderName, ev.DecoderVersion,
+		ev.ErrorMessage, raw,
+	)
+	return err
+}
+
 // UpdateFailedEventStatus 更新死信记录的处理状态（open / replayed / ignored）。
 // UpdateFailedEventStatus updates the status of a failed_events DLQ entry.
 func (p *IngestPostgresStore) UpdateFailedEventStatus(ctx context.Context, chainNetworkID uint64, id int64, status string) error {
