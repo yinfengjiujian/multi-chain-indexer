@@ -286,21 +286,50 @@ chains:
         start_block: 0
         enabled: false
 
-  # Phase 3 预留：Solana Devnet 测试网
-  # Phase 3 reserved: Solana Devnet testnet.
+  # Phase 3：Solana Devnet 测试网（适配器已完成；填入 SOLANA_DEVNET_RPC_URL 后将 enabled 改 true 即可启动）
+  # Phase 3: Solana Devnet testnet (adapter ready; set SOLANA_DEVNET_RPC_URL and enabled: true to run).
   - key: solana-devnet
     # Solana 适配器家族
     # Solana adapter family.
     adapter: solana
-    # 暂未启用
-    # Disabled until Phase 3 implementation.
+    # 默认关闭，填入 SOLANA_DEVNET_RPC_URL 后启用
+    # Disabled by default; enable after setting SOLANA_DEVNET_RPC_URL.
     enabled: false
-    # Solana Devnet RPC 占位符
+    # Solana Devnet RPC 占位符（如 https://api.devnet.solana.com 或 Helius Devnet RPC）
     # Solana Devnet RPC endpoint placeholder.
     rpc_url: ${SOLANA_DEVNET_RPC_URL}
+    # Devnet 创世哈希（启动强校验防混库）
+    # Devnet genesis hash verified on startup.
+    expected_chain_id: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
     # Solana 确认级别（confirmed / finalized）
     # Solana commitment level (confirmed / finalized).
     commitment: confirmed
-    # 挂载任务列表（预留空）
-    # Attached task list (reserved empty).
-    tasks: []
+    # Slot 确认缓冲（use_finalized_head=true 时追 finalized）
+    # Confirmation slot lag fallback.
+    confirmations: 32
+    use_finalized_head: true
+    max_reorg_depth: 64
+    batch_size: 5
+    header_batch_size: 5
+    poll_interval: 5s
+    rpc_timeout: 15s
+    rpc_max_retries: 3
+    tasks:
+      # 全量 SPL Token（含 Token-2022，保留 Base58 大小写，chain_token.token_type='SPL'）
+      # Full SPL Token transfer indexing (case-sensitive Base58, token_type='SPL').
+      - task_key: solana_devnet_spl_all
+        decoder: spl_transfer
+        decoder_version: v1
+        scope: full
+        scope_params: {}
+        start_block: 0
+        enabled: true
+      # 全量原生 SOL 转账（单位 lamports，NATIVE -> SOL / 9）
+      # Full native SOL transfer indexing (lamports, NATIVE -> SOL / 9).
+      - task_key: solana_devnet_native_sol
+        decoder: native_transfer
+        decoder_version: v1
+        scope: full
+        scope_params: {}
+        start_block: 0
+        enabled: true

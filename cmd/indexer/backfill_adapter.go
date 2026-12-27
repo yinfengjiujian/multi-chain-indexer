@@ -11,6 +11,10 @@ import (
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/decoder"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/mapper"
 	evmscanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/scanner"
+	solclient "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/solana/client"
+	soldeco "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/solana/decoder"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/chains/solana/helius"
+	solscanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/solana/scanner"
 	tronclient "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/tron/client"
 	trondeco "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/tron/decoder"
 	tronscanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/tron/scanner"
@@ -396,5 +400,166 @@ func buildTRONHistoryProviders(baseURL, apiKey string, timeout time.Duration, no
 		},
 	})
 	_ = reg.Register(cli)
+	return reg
+}
+
+// solanaRPCHistoryAdapter 将 Solana RPC 客户端与 SolanaScanner 适配为 backfill.RPCHistoryScanner。
+// solanaRPCHistoryAdapter adapts a Solana client and SolanaScanner to backfill.RPCHistoryScanner.
+type solanaRPCHistoryAdapter struct {
+	// 底层 Solana RPC 客户端。
+	// Underlying Solana RPC client.
+	client *solclient.Client
+	// Solana 区块与指令扫描器。
+	// Solana block/event scanner.
+	scanner *solscanner.SolanaScanner
+	// SPL Token 解码器。
+	// SPL Token decoder.
+	spl *soldeco.SPLTransferDecoder
+	// 原生 SOL 解码器。
+	// Native SOL decoder.
+	sol *soldeco.SOLTransferDecoder
+}
+
+// newSolanaRPCHistoryAdapter 创建 Solana 标准节点历史补扫适配器。
+// newSolanaRPCHistoryAdapter constructs a Solana RPC backfill adapter.
+func newSolanaRPCHistoryAdapter(client *solclient.Client, scanner *solscanner.SolanaScanner) *solanaRPCHistoryAdapter {
+	return &solanaRPCHistoryAdapter{
+		client:  client,
+		scanner: scanner,
+		spl:     soldeco.NewSPLTransferDecoder(),
+		sol:     soldeco.NewSOLTransferDecoder(),
+	}
+}
+
+// LatestHeight 返回当前 Solana 最新 Slot 高度。
+// LatestHeight returns the latest Solana slot.
+func (a *solanaRPCHistoryAdapter) LatestHeight(ctx context.Context) (uint64, error) {
+	return a.client.LatestHeight(ctx)
+}
+
+// ResolveTimeRange 复用二分查找将起止时间（Unix 秒）换算为 Solana Slot 区间。
+// ResolveTimeRange binary-searches Solana slots for the requested Unix timestamp window.
+func (a *solanaRPCHistoryAdapter) ResolveTimeRange(ctx context.Context, head uint64, fromUnix, toUnix int64) (uint64, uint64, error) {
+	return blocktime.ResolveRange(ctx, &solanaHeaderClient{scanner: a.scanner}, head, fromUnix, toUnix)
+}
+
+// solanaHeaderClient 将 SolanaScanner 包装为 blocktime.HeaderFetcher。
+// solanaHeaderClient adapts SolanaScanner.FetchBlocks to blocktime.HeaderFetcher.
+type solanaHeaderClient struct {
+	scanner *solscanner.SolanaScanner
+}
+
+// BatchHeaders 拉取指定 Slot 区间的区块摘要。
+// BatchHeaders fetches Solana block summaries across [fromHeight, toHeight].
+func (h *solanaHeaderClient) BatchHeaders(ctx context.Context, fromHeight, toHeight uint64) ([]model.RawBlock, error) {
+	return h.scanner.FetchBlocks(ctx, fromHeight, toHeight)
+}
+
+// FetchBlocks 批量获取 Solana 规范区块摘要（自动忽略跳块）。
+// FetchBlocks fetches canonical Solana blocks skipping empty slots.
+func (a *solanaRPCHistoryAdapter) FetchBlocks(ctx context.Context, fromHeight, toHeight uint64) ([]model.RawBlock, error) {
+	return a.scanner.FetchBlocks(ctx, fromHeight, toHeight)
+}
+
+// ScanRange 按目标地址与资产类别扫描 Slot 区间并返回 SPL / 原生 SOL 转账记录。
+// ScanRange scans [fromHeight, toHeight] and decodes matching SPL and native SOL transfers.
+func (a *solanaRPCHistoryAdapter) ScanRange(ctx context.Context, fromHeight, toHeight uint64, addresses, categories []string) ([]model.DecodedRecord, error) {
+	wantSPL, wantSOL := parseSolanaBackfillCategories(categories)
+	var topics []string
+	if wantSPL {
+		topics = append(topics, soldeco.TopicSPLTransfer)
+	}
+	if wantSOL {
+		topics = append(topics, soldeco.TopicNativeSOL)
+	}
+	if len(topics) == 0 {
+		return nil, nil
+	}
+	rawEvents, err := a.scanner.FetchEvents(ctx, model.QueryPlan{
+		FromHeight:    fromHeight,
+		ToHeight:      toHeight,
+		FullScan:      true,
+		TopicsOrTypes: topics,
+	})
+	if err != nil {
+		return nil, err
+	}
+	addrScope := scope.NewAddressScope(addresses)
+	var records []model.DecodedRecord
+	for i := range rawEvents {
+		ev := &rawEvents[i]
+		ok, err := addrScope.Match(ctx, ev)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		if wantSOL && ev.TopicOrType == soldeco.TopicNativeSOL {
+			recs, err := a.sol.Decode(ctx, ev)
+			if err != nil {
+				return nil, err
+			}
+			records = append(records, recs...)
+			continue
+		}
+		if wantSPL && ev.TopicOrType == soldeco.TopicSPLTransfer {
+			recs, err := a.spl.Decode(ctx, ev)
+			if err != nil {
+				return nil, err
+			}
+			records = append(records, recs...)
+		}
+	}
+	return records, nil
+}
+
+// parseSolanaBackfillCategories 解析 Solana 回填任务勾选的资产类别。
+// parseSolanaBackfillCategories parses category flags for Solana rpc_range backfills.
+func parseSolanaBackfillCategories(cats []string) (wantSPL, wantSOL bool) {
+	if len(cats) == 0 {
+		return true, true
+	}
+	for _, raw := range cats {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "spl", "token", "erc20":
+			wantSPL = true
+		case "sol", "native", "external":
+			wantSOL = true
+		}
+	}
+	return wantSPL, wantSOL
+}
+
+// resolveHeliusAPIKey 严格按网络读取 Helius API Key（禁止跨网回退）。
+// resolveHeliusAPIKey reads the network-specific Helius API key without cross-network fallback.
+func resolveHeliusAPIKey(network string) string {
+	upper := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(network), "-", "_"))
+	if strings.Contains(upper, "DEVNET") {
+		return strings.TrimSpace(os.Getenv("HELIUS_DEVNET_API_KEY"))
+	}
+	if strings.Contains(upper, "MAINNET") {
+		return strings.TrimSpace(os.Getenv("HELIUS_MAINNET_API_KEY"))
+	}
+	return strings.TrimSpace(os.Getenv("HELIUS_API_KEY"))
+}
+
+// buildSolanaHistoryProviders 为 Solana 网络构建并可选挂载 Helius 历史回填插件。
+// buildSolanaHistoryProviders builds a HistoryProviderRegistry mounting Helius when an API key is set.
+func buildSolanaHistoryProviders(network string, timeout time.Duration) *backfill.HistoryProviderRegistry {
+	reg := backfill.NewHistoryProviderRegistry()
+	if key := resolveHeliusAPIKey(network); key != "" {
+		baseURL := "https://api.helius.xyz"
+		if strings.Contains(strings.ToUpper(network), "DEVNET") {
+			baseURL = "https://api-devnet.helius.xyz"
+		}
+		if cli, err := helius.NewProvider(helius.Options{
+			BaseURL: baseURL,
+			APIKey:  key,
+			Timeout: timeout,
+		}); err == nil {
+			_ = reg.Register(cli)
+		}
+	}
 	return reg
 }

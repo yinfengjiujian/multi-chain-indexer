@@ -14,6 +14,10 @@ import (
 	evmfinality "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/finality"
 	evmplanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/planner"
 	evmscanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/evm/scanner"
+	solclient "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/solana/client"
+	solfinality "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/solana/finality"
+	solplanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/solana/planner"
+	solscanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/solana/scanner"
 	tronclient "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/tron/client"
 	tronfinality "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/tron/finality"
 	tronplanner "github.com/yinfengjiujian/multi-chain-indexer/internal/chains/tron/planner"
@@ -147,17 +151,17 @@ func run(ctx context.Context, stop context.CancelFunc, mode app.Mode, basePath, 
 	return ctx.Err()
 }
 
-// filterEnabledChains 返回所有启用且当前已实现适配器的链配置（evm / tron）。
-// filterEnabledChains returns all enabled chain configs with implemented adapters (evm / tron).
+// filterEnabledChains 返回所有启用且当前已实现适配器的链配置（evm / tron / solana）。
+// filterEnabledChains returns all enabled chain configs with implemented adapters (evm / tron / solana).
 func filterEnabledChains(chains []config.ChainConfig) ([]config.ChainConfig, error) {
 	var targets []config.ChainConfig
 	for _, ch := range chains {
-		if ch.Enabled && (ch.Adapter == model.ChainTypeEVM || ch.Adapter == model.ChainTypeTRON) {
+		if ch.Enabled && (ch.Adapter == model.ChainTypeEVM || ch.Adapter == model.ChainTypeTRON || ch.Adapter == model.ChainTypeSolana) {
 			targets = append(targets, ch)
 		}
 	}
 	if len(targets) == 0 {
-		return nil, errors.New("no enabled evm or tron chain found in config")
+		return nil, errors.New("no enabled evm, tron, or solana chain found in config")
 	}
 	return targets, nil
 }
@@ -297,6 +301,32 @@ func setupOneChain(
 		})
 		rpcBackfill = newTRONRPCHistoryAdapter(tronAdapter, sc)
 		providers = buildTRONHistoryProviders(target.RPCURL, apiKey, target.RPCTimeout, tronAdapter)
+	case model.ChainTypeSolana:
+		solAdapter, err := solclient.NewClient(target.RPCURL, solclient.Options{
+			Network:    target.Key,
+			Commitment: target.Commitment,
+			RPCTimeout: target.RPCTimeout,
+			MaxRetries: target.RPCMaxRetries,
+		})
+		if err != nil {
+			return err
+		}
+		adapter = solAdapter
+		fin := model.FinalityConfirmed
+		if solAdapter.Commitment() == solclient.CommitmentFinalized {
+			fin = model.FinalityFinalized
+		}
+		sc := solscanner.NewSolanaScanner(solAdapter, solscanner.Options{Finality: fin})
+		blockScanner, eventScanner = sc, sc
+		pl := solplanner.NewSolanaPlanner()
+		planner, merger = pl, pl
+		policy = solfinality.NewSolanaFinalityPolicy(solfinality.PolicyOptions{
+			Confirmations:    target.Confirmations,
+			UseFinalizedHead: target.UseFinalizedHead || solAdapter.Commitment() == solclient.CommitmentFinalized,
+			MaxReorgDepth:    target.MaxReorgDepth,
+		})
+		rpcBackfill = newSolanaRPCHistoryAdapter(solAdapter, sc)
+		providers = buildSolanaHistoryProviders(target.Key, target.RPCTimeout)
 	default:
 		return errors.New("unsupported adapter: " + string(target.Adapter))
 	}
@@ -329,6 +359,26 @@ func setupOneChain(
 		})
 		blockScanner, eventScanner = sc, sc
 		rpcBackfill = newTRONRPCHistoryAdapter(adapter.(*tronclient.Client), sc)
+	} else if target.Adapter == model.ChainTypeSolana {
+		solAdapter := adapter.(*solclient.Client)
+		fin := model.FinalityConfirmed
+		if solAdapter.Commitment() == solclient.CommitmentFinalized {
+			fin = model.FinalityFinalized
+		}
+		sc := solscanner.NewSolanaScanner(solAdapter, solscanner.Options{
+			ChainNetworkID: netID,
+			Finality:       fin,
+		})
+		blockScanner, eventScanner = sc, sc
+		rpcBackfill = newSolanaRPCHistoryAdapter(solAdapter, sc)
+		// 初始化 Solana 原生币元信息（NATIVE -> SOL / 9 lamports）。
+		// Seed Solana native token metadata (NATIVE -> SOL / 9 lamports).
+		_ = st.UpdateTokenMeta(ctx, netID, model.TokenMeta{
+			ContractAddress: model.NativeTokenAddress,
+			Symbol:          "SOL",
+			Name:            "Solana",
+			Decimals:        9,
+		})
 	}
 
 	if setup.primaryAdapter == nil {
