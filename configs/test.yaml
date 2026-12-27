@@ -289,47 +289,89 @@ chains:
   # Phase 3：Solana Devnet 测试网（适配器已完成；填入 SOLANA_DEVNET_RPC_URL 后将 enabled 改 true 即可启动）
   # Phase 3: Solana Devnet testnet (adapter ready; set SOLANA_DEVNET_RPC_URL and enabled: true to run).
   - key: solana-devnet
-    # Solana 适配器家族
-    # Solana adapter family.
+    # Solana 适配器家族（evm / tron / solana）
+    # Solana adapter family (evm / tron / solana).
     adapter: solana
-    # 默认关闭，填入 SOLANA_DEVNET_RPC_URL 后启用
-    # Disabled by default; enable after setting SOLANA_DEVNET_RPC_URL.
+    # 默认关闭，在 .env 填入 SOLANA_DEVNET_RPC_URL 后改为 true 启用
+    # Disabled by default; set true after configuring SOLANA_DEVNET_RPC_URL in .env.
     enabled: false
     # Solana Devnet RPC 占位符（如 https://api.devnet.solana.com 或 Helius Devnet RPC）
     # Solana Devnet RPC endpoint placeholder.
     rpc_url: ${SOLANA_DEVNET_RPC_URL}
-    # Devnet 创世哈希（启动强校验防混库）
-    # Devnet genesis hash verified on startup.
+    # Devnet 创世哈希（启动时调 getGenesisHash 强校验，防止误连主网混库）
+    # Devnet genesis hash verified via getGenesisHash on startup to prevent cross-network mixups.
     expected_chain_id: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
-    # Solana 确认级别（confirmed / finalized）
-    # Solana commitment level (confirmed / finalized).
+    # Solana 确认级别：confirmed（约 0.4~1s 超级多数确认）或 finalized（不可逆最终确认）
+    # Solana commitment level: confirmed or finalized.
     commitment: confirmed
-    # Slot 确认缓冲（use_finalized_head=true 时追 finalized）
-    # Confirmation slot lag fallback.
+    # Slot 确认滞后缓冲（仅 use_finalized_head=false 时生效；Solana 约 400ms 一个 Slot）
+    # Confirmation slot lag fallback (used only when use_finalized_head=false; ~400ms per slot).
     confirmations: 32
+    # 是否直接追 Solana 原生 finalized Slot（true 时忽略 confirmations，最安全防分叉）
+    # Follow native finalized slot when true (safest against forks; ignores confirmations).
     use_finalized_head: true
+    # 允许自动回滚的最大 Slot 分叉深度（超过触发 ErrReorgTooDeep 停机告警，拒绝自动删库）
+    # Maximum automatic slot rollback depth before halting with ErrReorgTooDeep.
     max_reorg_depth: 64
+    # 单轮最多同步的 Slot 数量（兼容跳块，公共 Devnet 建议保持 5 避免 429）
+    # Maximum slots synced per cycle (handles skipped slots; keep 5 on public Devnet to avoid 429).
     batch_size: 5
+    # 兼容占位校验字段（要求 > 0）
+    # Compatibility placeholder required to be > 0.
     header_batch_size: 5
+    # 追平安全头后的轮询等待间隔
+    # Polling interval once caught up to the safe head.
     poll_interval: 5s
+    # 单次 JSON-RPC 请求超时时间（含 getBlock(jsonParsed) v1 交易解析）
+    # Per-request JSON-RPC timeout.
     rpc_timeout: 15s
+    # 可重试错误（429 / 5xx / 网络抖动）的最大退避重试次数
+    # Maximum backoff retry attempts for transient RPC errors.
     rpc_max_retries: 3
+    # 挂载在 Solana Devnet 上的任务列表（每个 Slot 仅拉 1 次，内存扇出多任务）
+    # Indexing tasks sharing a single block fetch per slot.
     tasks:
-      # 全量 SPL Token（含 Token-2022，保留 Base58 大小写，chain_token.token_type='SPL'）
-      # Full SPL Token transfer indexing (case-sensitive Base58, token_type='SPL').
+      # 全量 SPL Token 转账任务（支持 spl-token 与 Token-2022，含 CPI 内部指令，保留 Base58 大小写，chain_token.token_type='SPL'）
+      # Full SPL Token transfer indexing (outer + CPI inner instructions, case-sensitive Base58, token_type='SPL').
       - task_key: solana_devnet_spl_all
+        # 绑定的 SPL 解码器名称
+        # Bound SPL decoder name.
         decoder: spl_transfer
+        # 绑定的解码器版本
+        # Bound decoder version.
         decoder_version: v1
+        # 过滤规则：full 为全量扫描（也可用 contract 按 Mint 白名单过滤）
+        # Scope filter: full scan (or contract with Base58 mint allowlist).
         scope: full
+        # 过滤规则参数（full 留空）
+        # Scope filter parameters (empty for full scan).
         scope_params: {}
+        # 首次无游标时的起始 Slot（规则与 ETH/TRON 完全一致）：
+        #   - 0：从最新安全 Slot 起步；> 0：从指定 Slot 起步
+        #   - 仅在 indexer_cursor 无该链游标时生效！重启永远从 cursor+1 续追
+        # Initial start slot when no cursor exists (0 starts from safe head; ignored once cursor exists).
         start_block: 0
+        # 是否启用该任务
+        # Whether this task is enabled.
         enabled: true
-      # 全量原生 SOL 转账（单位 lamports，NATIVE -> SOL / 9）
+      # 全量原生 SOL 转账任务（单位 lamports，1 SOL = 10^9 lamports，chain_token 自动初始化 NATIVE -> SOL / 9）
       # Full native SOL transfer indexing (lamports, NATIVE -> SOL / 9).
       - task_key: solana_devnet_native_sol
+        # 绑定的原生转账解码器名称
+        # Bound native transfer decoder name.
         decoder: native_transfer
+        # 绑定的解码器版本
+        # Bound decoder version.
         decoder_version: v1
+        # 全量扫描成功的非零原生 SOL 转账（自动过滤 meta.err != nil 失败交易）
+        # Full scan of successful non-zero native SOL transfers.
         scope: full
+        # 过滤规则参数（full 留空）
+        # Scope filter parameters.
         scope_params: {}
+        # 首次无游标时的起始 Slot（0 表示从最新安全 Slot 开始）
+        # Initial start slot (first run without cursor only).
         start_block: 0
+        # 是否启用该任务
+        # Whether this task is enabled.
         enabled: true

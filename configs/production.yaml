@@ -263,33 +263,87 @@ chains:
   #    Solana Mainnet (adapter ready; configure commercial RPC and Helius key)
   # ----------------------------------------------------------------------------
   - key: solana-mainnet
+    # Solana 适配器家族
+    # Solana adapter family.
     adapter: solana
+    # 默认关闭；在 .env.production 配好商业 SOLANA_MAINNET_RPC_URL 后再改为 true
+    # Disabled by default; enable after setting a commercial SOLANA_MAINNET_RPC_URL in .env.production.
     enabled: false
+    # Solana 主网 RPC URL（强烈推荐 Helius / QuickNode / Alchemy 付费节点；公共节点限频严且易漏块）
+    # Commercial Solana mainnet RPC URL (Helius / QuickNode / Alchemy strongly recommended).
     rpc_url: ${SOLANA_MAINNET_RPC_URL}
-    # 主网创世哈希（启动强校验防混库）
-    # Mainnet-Beta genesis hash verified on startup.
+    # 主网创世哈希（启动时调 getGenesisHash 强校验，防止误连 Devnet 混库）
+    # Mainnet-Beta genesis hash verified on startup to prevent cross-network corruption.
     expected_chain_id: "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+    # 生产推荐使用 finalized（不可逆最终确认，杜绝回滚风险）
+    # Use finalized commitment in production for irreversible safety.
     commitment: finalized
+    # Slot 确认滞后缓冲（仅 use_finalized_head=false 时生效；Solana 约 400ms 一个 Slot）
+    # Confirmation slot lag fallback when use_finalized_head=false.
     confirmations: 32
+    # 生产追 Solana 原生 finalized Slot
+    # Follow Solana's native finalized slot in production.
     use_finalized_head: true
+    # 允许自动回滚的最大 Slot 分叉深度（超限触发 ErrReorgTooDeep 熔断告警）
+    # Maximum automatic rollback depth before halting with ErrReorgTooDeep.
     max_reorg_depth: 64
+    # 单轮最多同步 Slot 数量（商业节点追平时可适当调大到 10~20）
+    # Maximum slots synced per cycle (can raise to 10-20 on paid RPC nodes).
     batch_size: 5
+    # 兼容占位校验字段（要求 > 0）
+    # Compatibility placeholder required to be > 0.
     header_batch_size: 5
+    # 追平后轮询等待间隔
+    # Polling interval when caught up.
     poll_interval: 5s
+    # 单次 JSON-RPC 请求超时时间（主网单块交易量较大，建议保持 15s~20s）
+    # Per-request JSON-RPC timeout (mainnet blocks can be large).
     rpc_timeout: 15s
+    # 可重试错误（429 / 5xx / 超时）的最大退避重试次数
+    # Maximum backoff retry attempts for transient RPC errors.
     rpc_max_retries: 3
+    # 挂载在 Solana 主网上的任务列表（单 Slot 一次拉取内存扇出多任务）
+    # Indexing tasks sharing a single block fetch per slot.
     tasks:
+      # 全量 SPL Token（含 Token-2022 与 CPI 内部指令，保留 Base58 大小写，chain_token.token_type='SPL'）
+      # Full SPL Token transfer indexing (outer + CPI inner, case-sensitive Base58, token_type='SPL').
       - task_key: solana_mainnet_spl_all
+        # 绑定的 SPL 解码器名称
+        # Bound SPL decoder name.
         decoder: spl_transfer
+        # 绑定的解码器版本
+        # Bound decoder version.
         decoder_version: v1
+        # 过滤规则：full 为全量扫描（也可用 contract 按 Mint 白名单过滤，或 address 按钱包集合过滤）
+        # Scope filter: full scan (or contract/address scoped).
         scope: full
+        # 过滤规则参数（full 留空）
+        # Scope filter parameters.
         scope_params: {}
+        # 首次无游标时的起始 Slot（0 = 最新安全 Slot；严禁生产误填 0 以外过老 Slot 全扫历史！）
+        # Initial start slot when no cursor exists (0 starts at safe head).
         start_block: 0
+        # 是否启用该任务
+        # Whether this task is enabled.
         enabled: true
+      # 全量原生 SOL 转账（单位 lamports，1 SOL = 10^9，chain_token 自动初始化 NATIVE -> SOL / 9）
+      # Full native SOL transfer indexing (lamports, NATIVE -> SOL / 9).
       - task_key: solana_mainnet_native_sol
+        # 绑定的原生转账解码器名称
+        # Bound native transfer decoder name.
         decoder: native_transfer
+        # 绑定的解码器版本
+        # Bound decoder version.
         decoder_version: v1
+        # 全量扫描成功的非零原生 SOL 转账（自动过滤失败交易）
+        # Full scan of successful non-zero native SOL transfers.
         scope: full
+        # 过滤规则参数（full 留空）
+        # Scope filter parameters.
         scope_params: {}
+        # 首次无游标时的起始 Slot（0 表示从最新 finalized Slot 开始）
+        # Initial start slot (first run without cursor only).
         start_block: 0
+        # 是否启用该任务
+        # Whether this task is enabled.
         enabled: true
