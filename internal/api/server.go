@@ -36,9 +36,12 @@ type transferDTO struct {
 	// 记录主键 ID（Keyset 分页游标第二键）。
 	// Monotonic row ID used as the keyset tie-breaker.
 	ID int64 `json:"id"`
-	// 产出该记录的索引任务名。
-	// Task key that emitted this transfer.
+	// 首次写入该记录的任务标识。
+	// Task key that first persisted this transfer.
 	TaskKey string `json:"taskKey"`
+	// 已记录的全部命中任务。
+	// All recorded matching tasks.
+	TaskKeys []string `json:"taskKeys"`
 	// 所在区块高度。
 	// Block height.
 	BlockHeight uint64 `json:"blockHeight"`
@@ -441,6 +444,7 @@ func (s *Server) handleTransfers(w http.ResponseWriter, r *http.Request) {
 		items = append(items, transferDTO{
 			ID:             row.ID,
 			TaskKey:        row.TaskKey,
+			TaskKeys:       row.TaskKeys,
 			BlockHeight:    row.Transfer.BlockHeight,
 			TxHash:         row.Transfer.TxHash,
 			EventIndex:     row.Transfer.EventIndex,

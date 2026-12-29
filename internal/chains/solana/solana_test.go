@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -96,7 +97,7 @@ func TestSolanaEndToEndFanOutAndFailureFilter(t *testing.T) {
 							{
 								Program:   "system",
 								ProgramID: solscanner.SystemProgramID,
-								Parsed:    json.RawMessage(`{"type":"transfer","info":{"source":"` + testAlice + `","destination":"` + testBob + `","lamports":500000000}}`),
+								Parsed:    json.RawMessage(`{"type":"transfer","info":{"source":"` + testAlice + `","destination":"` + testBob + `","lamports":9007199254740993}}`),
 							},
 						},
 					},
@@ -193,7 +194,7 @@ func TestSolanaEndToEndFanOutAndFailureFilter(t *testing.T) {
 		if r.Transfer.FromAddress != testAlice || r.Transfer.ToAddress != testBob {
 			t.Fatalf("Base58 casing altered: %+v", r.Transfer)
 		}
-		if r.Transfer.TransferType == model.TransferTypeNative && r.Transfer.Amount.Cmp(big.NewInt(500000000)) == 0 {
+		if r.Transfer.TransferType == model.TransferTypeNative && r.Transfer.Amount.Cmp(big.NewInt(9007199254740993)) == 0 {
 			sawSOL = true
 		}
 		if r.Transfer.TransferType == model.TransferTypeToken && r.Transfer.TokenAddress == testUSDCMint && r.Transfer.Amount.Cmp(big.NewInt(2500000)) == 0 && r.Transfer.EventIndex == "0:0" {
@@ -202,6 +203,54 @@ func TestSolanaEndToEndFanOutAndFailureFilter(t *testing.T) {
 	}
 	if !sawSOL || !sawSPL {
 		t.Fatalf("missing expected transfers: sawSOL=%v sawSPL=%v", sawSOL, sawSPL)
+	}
+}
+
+// TestPlainSPLTransferMint 验证普通 CPI 转账只从参与账户的余额解析 mint，并精确保留金额。
+// TestPlainSPLTransferMint verifies plain CPI transfers use only participant balances and retain exact amounts.
+func TestPlainSPLTransferMint(t *testing.T) {
+	for _, tc := range []struct {
+		name, pre, post, wantError string
+	}{
+		{"closed source", `[{"accountIndex":2,"mint":"MintA"}]`, `[]`, ""},
+		{"created destination", `[]`, `[{"accountIndex":1,"mint":"MintA"}]`, ""},
+		{"agree", `[{"accountIndex":2,"mint":"MintA"}]`, `[{"accountIndex":1,"mint":"MintA"}]`, ""},
+		{"unrelated", `[{"accountIndex":0,"mint":"MintA"}]`, `[{"accountIndex":3,"mint":"MintA"}]`, "missing"},
+		{"endpoints disagree", `[{"accountIndex":2,"mint":"MintA"}]`, `[{"accountIndex":1,"mint":"Minta"}]`, "conflicting"},
+		{"source changed", `[{"accountIndex":2,"mint":"MintB"}]`, `[{"accountIndex":2,"mint":"MintA"}]`, "conflicting"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct{ Method string }
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				if req.Method == "getBlocks" {
+					_, _ = w.Write([]byte(`{"result":[42]}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"result":{"transactions":[{
+					"transaction":{"signatures":["Sig"],"message":{"accountKeys":[{"pubkey":"payer"},{"pubkey":"dst"},{"pubkey":"src","source":"lookupTable"}]}},
+					"meta":{"preTokenBalances":` + tc.pre + `,"postTokenBalances":` + tc.post + `,"innerInstructions":[{"index":0,"instructions":[{
+						"programId":"` + solscanner.Token2022ProgramID + `","parsed":{"type":"transfer","info":{"source":"src","destination":"dst","amount":18446744073709551615}}
+					}]}]}}]}}`))
+			}))
+			defer srv.Close()
+			cli, _ := solclient.NewClient(srv.URL, solclient.Options{MinInterval: -1})
+			sc := solscanner.NewSolanaScanner(cli, solscanner.Options{})
+			events, err := sc.FetchEvents(context.Background(), model.QueryPlan{FromHeight: 42, ToHeight: 42, Contracts: []string{"MintA"}})
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) || len(events) != 0 {
+					t.Fatalf("expected %s mint error and no events, got %v, %v", tc.wantError, events, err)
+				}
+				return
+			}
+			if err != nil || len(events) != 1 || events[0].ContractAddr != "MintA" {
+				t.Fatalf("expected one MintA event: %v, %v", events, err)
+			}
+			p := events[0].Payload.(*soldecoder.SPLTransferPayload)
+			if p.Mint != "MintA" || p.Amount.String() != "18446744073709551615" {
+				t.Fatalf("unexpected payload: %+v", p)
+			}
+		})
 	}
 }
 
@@ -214,7 +263,7 @@ func TestHeliusHistoryProvider(t *testing.T) {
 			"slot":200,
 			"timestamp":1735000100,
 			"nativeTransfers":[{"fromUserAccount":"` + testAlice + `","toUserAccount":"` + testBob + `","amount":1000000000}],
-			"tokenTransfers":[{"fromUserAccount":"` + testAlice + `","toUserAccount":"` + testBob + `","mint":"` + testUSDCMint + `","tokenAmount":1.5}]
+			"tokenTransfers":[{"fromUserAccount":"` + testAlice + `","toUserAccount":"` + testBob + `","mint":"` + testUSDCMint + `","tokenAmount":900719925474099312345678901e-11}]
 		}]`))
 	}))
 	defer srv.Close()
@@ -230,7 +279,7 @@ func TestHeliusHistoryProvider(t *testing.T) {
 	if len(page.Transfers) != 2 {
 		t.Fatalf("expected 2 transfers, got %d", len(page.Transfers))
 	}
-	if page.Transfers[0].AmountRaw != "1000000000" || page.Transfers[1].AmountRaw != "1.5" {
+	if page.Transfers[0].AmountRaw != "1000000000" || page.Transfers[1].AmountRaw != "9007199254740993.12345678901" {
 		t.Fatalf("unexpected amounts: %+v", page.Transfers)
 	}
 }

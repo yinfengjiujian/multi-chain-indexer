@@ -292,7 +292,7 @@ func (p *IngestPostgresStore) RetryWebhookDelivery(ctx context.Context, chainNet
 		     last_error = '',
 		     next_retry_at = NULL,
 		     updated_at = NOW()
-		 WHERE chain_network_id = $1 AND id = $2`,
+		 WHERE chain_network_id = $1 AND id = $2 AND status <> 'revoked'`,
 		int64(chainNetworkID), id,
 	)
 	if err != nil {

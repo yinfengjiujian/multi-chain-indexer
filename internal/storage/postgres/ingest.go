@@ -200,15 +200,30 @@ func (p *IngestPostgresStore) AcquireAdvisoryLock(ctx context.Context, lockKey i
 // GetNetworkCursor 读取指定链网络当前已提交的最小共同游标进度。
 // GetNetworkCursor loads the committed tip height and hash for the given chain network.
 func (p *IngestPostgresStore) GetNetworkCursor(ctx context.Context, chainNetworkID uint64) (uint64, string, bool, error) {
+	return p.getCursor(ctx, chainNetworkID, nil)
+}
+
+// GetMountedCursor 仅在指定网络的挂载任务中选择最低已有游标。
+// GetMountedCursor selects the lowest existing cursor among the mounted tasks on the network.
+func (p *IngestPostgresStore) GetMountedCursor(ctx context.Context, chainNetworkID uint64, taskKeys []string) (uint64, string, bool, error) {
+	if len(taskKeys) == 0 {
+		return 0, "", false, nil
+	}
+	return p.getCursor(ctx, chainNetworkID, taskKeys)
+}
+
+// getCursor 按任务集合读取最低游标，nil 表示网络级查询不限制任务。
+// getCursor loads the lowest cursor, using nil for an unfiltered network-level query.
+func (p *IngestPostgresStore) getCursor(ctx context.Context, chainNetworkID uint64, taskKeys []string) (uint64, string, bool, error) {
 	var h int64
 	var hash string
 	err := p.pool.QueryRow(ctx,
 		`SELECT last_scanned_height, last_block_hash
 		 FROM indexer_cursor
-		 WHERE chain_network_id = $1
-		 ORDER BY last_scanned_height ASC
+		 WHERE chain_network_id = $1 AND ($2::text[] IS NULL OR task_key = ANY($2))
+		 ORDER BY last_scanned_height ASC, task_key ASC
 		 LIMIT 1`,
-		int64(chainNetworkID),
+		int64(chainNetworkID), taskKeys,
 	).Scan(&h, &hash)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, "", false, nil
@@ -360,35 +375,18 @@ func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint
 				amountStr = tr.Amount.String()
 			}
 
-			// 全局双向防重：无论实时扫描还是历史回填、无论写入先后顺序或 task_key 是否相同，同一笔链上转账最多入库一次。
-			// Global bidirectional deduplication across live ingest, backfill, task_key values, and alc: vs canonical formats.
-			var exists bool
-			if strings.HasPrefix(tr.EventIndex, "alc:") {
-				if err := tx.QueryRow(ctx,
-					`SELECT EXISTS (
-					     SELECT 1 FROM chain_transfer
-					     WHERE chain_network_id = $1
-					       AND transaction_id = $2
-					       AND token_id = $3
-					       AND from_address = $4
-					       AND to_address = $5
-					       AND amount = $6
-					       AND transfer_type = $7
-					 )`,
-					int64(chainNetworkID), txID, tokenID, tr.FromAddress, tr.ToAddress, amountStr, string(tr.TransferType),
-				).Scan(&exists); err != nil {
-					return 0, fmt.Errorf("check global tuple dup %s#%s: %w", tr.TxHash, tr.EventIndex, err)
-				}
-			} else {
-				if err := tx.QueryRow(ctx,
-					`SELECT EXISTS (
-					     SELECT 1 FROM chain_transfer
+			// EVM 只按事件位置去重；其他链暂时保留旧提供商定位符的内容匹配。
+			// EVM uses only event identity; other chains retain legacy tuple matching for provider locators.
+			if chainType != model.ChainTypeEVM {
+				var existingID int64
+				err := tx.QueryRow(ctx,
+					`SELECT id FROM chain_transfer
 					     WHERE chain_network_id = $1
 					       AND transaction_id = $2
 					       AND (
 					           event_index = $3
 					           OR (
-					               event_index LIKE 'alc:%'
+					               ($9 OR event_index LIKE 'alc:%')
 					               AND token_id = $4
 					               AND from_address = $5
 					               AND to_address = $6
@@ -396,33 +394,47 @@ func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint
 					               AND transfer_type = $8
 					           )
 					       )
-					 )`,
+					     ORDER BY (event_index = $3) DESC, id LIMIT 1`,
 					int64(chainNetworkID), txID, tr.EventIndex,
-					tokenID, tr.FromAddress, tr.ToAddress, amountStr, string(tr.TransferType),
-				).Scan(&exists); err != nil {
+					tokenID, tr.FromAddress, tr.ToAddress, amountStr, string(tr.TransferType), strings.HasPrefix(tr.EventIndex, "alc:"),
+				).Scan(&existingID)
+				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 					return 0, fmt.Errorf("check global event dup %s#%s: %w", tr.TxHash, tr.EventIndex, err)
 				}
-			}
-			if exists {
-				continue
+				if err == nil {
+					if err := linkTransferTask(ctx, tx, existingID, c.TaskKey); err != nil {
+						return 0, err
+					}
+					continue
+				}
 			}
 
 			// 依赖数据库唯一索引（含 uidx_chain_transfer_canonical_event）+ ON CONFLICT DO NOTHING 兜底并发竞态。
 			// Rely on DB unique indexes (including uidx_chain_transfer_canonical_event) and ON CONFLICT DO NOTHING for race safety.
-			tag, err := tx.Exec(ctx,
+			var transferID int64
+			err := tx.QueryRow(ctx,
 				`INSERT INTO chain_transfer
 				 (chain_network_id, block_id, block_number, transaction_id, tx_hash, token_id, task_key,
 				  from_address, to_address, amount, transfer_type, event_index, decoder_name, decoder_version)
 				 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-				 ON CONFLICT DO NOTHING`,
+				 ON CONFLICT DO NOTHING RETURNING id`,
 				int64(chainNetworkID), blockID, int64(tr.BlockHeight), txID, tr.TxHash, tokenID, c.TaskKey,
 				tr.FromAddress, tr.ToAddress, amountStr, string(tr.TransferType), tr.EventIndex,
 				tr.DecoderName, tr.DecoderVersion,
-			)
+			).Scan(&transferID)
+			inserted := err == nil
+			if errors.Is(err, pgx.ErrNoRows) {
+				err = tx.QueryRow(ctx, `SELECT id FROM chain_transfer
+					WHERE chain_network_id = $1 AND transaction_id = $2 AND event_index = $3`,
+					int64(chainNetworkID), txID, tr.EventIndex).Scan(&transferID)
+			}
 			if err != nil {
 				return 0, fmt.Errorf("insert chain_transfer %s#%s: %w", tr.TxHash, tr.EventIndex, err)
 			}
-			if tag.RowsAffected() == 0 {
+			if err := linkTransferTask(ctx, tx, transferID, c.TaskKey); err != nil {
+				return 0, err
+			}
+			if !inserted {
 				continue
 			}
 			insertedCount++
@@ -439,7 +451,7 @@ func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint
 			if len(watchedSet) > 0 && len(transferEndpoints) > 0 {
 				matchedAddr := matchWatchedAddress(watchedSet, tr.FromAddress, tr.ToAddress)
 				if matchedAddr != "" {
-					if err := enqueueTransferWebhooks(ctx, tx, chainNetworkID, c.TaskKey, source, matchedAddr, amountStr, tr, transferEndpoints); err != nil {
+					if err := enqueueTransferWebhooks(ctx, tx, chainNetworkID, c.TaskKey, source, matchedAddr, amountStr, tr, transferID, transferEndpoints); err != nil {
 						return 0, err
 					}
 				}
@@ -469,6 +481,14 @@ func (p *IngestPostgresStore) saveBatch(ctx context.Context, chainNetworkID uint
 		return 0, err
 	}
 	return insertedCount, nil
+}
+
+// linkTransferTask 在当前写入事务内幂等记录一次任务命中。
+// linkTransferTask idempotently records a task match in the current write transaction.
+func linkTransferTask(ctx context.Context, tx pgx.Tx, transferID int64, taskKey string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO chain_transfer_task (transfer_id, task_key)
+		VALUES ($1, $2) ON CONFLICT DO NOTHING`, transferID, taskKey)
+	return err
 }
 
 // loadWatchedWebhookTargets 在事务内查询当前网络已启用的监听地址与订阅 transfer 的 Webhook 端点 ID。
@@ -555,9 +575,10 @@ func enqueueTransferWebhooks(
 	matchedAddr string,
 	amountStr string,
 	tr *model.DecodedTransfer,
+	transferID int64,
 	endpointIDs []int64,
 ) error {
-	eventID := fmt.Sprintf("%d:%s:%s", chainNetworkID, tr.TxHash, tr.EventIndex)
+	eventID := fmt.Sprintf("%d:%s:%s:%d", chainNetworkID, tr.TxHash, tr.EventIndex, transferID)
 	payloadBytes, err := json.Marshal(map[string]any{
 		"eventType":      "transfer",
 		"eventId":        eventID,
@@ -581,12 +602,9 @@ func enqueueTransferWebhooks(
 	}
 	for _, epID := range endpointIDs {
 		if _, err := tx.Exec(ctx,
-			`INSERT INTO webhook_delivery (endpoint_id, chain_network_id, task_key, event_id, payload, status, updated_at)
-			 SELECT $1, $2, $3, $4, $5::jsonb, 'pending', NOW()
-			 WHERE NOT EXISTS (
-			     SELECT 1 FROM webhook_delivery WHERE endpoint_id = $1 AND event_id = $4
-			 )`,
-			epID, int64(chainNetworkID), taskKey, eventID, string(payloadBytes),
+			`INSERT INTO webhook_delivery (endpoint_id, chain_network_id, task_key, event_id, payload, transfer_id)
+			 VALUES ($1, $2, $3, $4, $5::jsonb, $6)`,
+			epID, int64(chainNetworkID), taskKey, eventID, string(payloadBytes), transferID,
 		); err != nil {
 			return fmt.Errorf("enqueue webhook_delivery ep=%d event=%s: %w", epID, eventID, err)
 		}
@@ -623,7 +641,7 @@ func (p *IngestPostgresStore) RollbackNetworkFrom(ctx context.Context, chainNetw
 		int64(chainNetworkID), int64(fromHeight-1),
 	).Scan(&prevHash)
 	if errors.Is(err, pgx.ErrNoRows) {
-		if _, delErr := tx.Exec(ctx, `DELETE FROM indexer_cursor WHERE chain_network_id = $1`, int64(chainNetworkID)); delErr != nil {
+		if _, delErr := tx.Exec(ctx, `DELETE FROM indexer_cursor WHERE chain_network_id = $1 AND last_scanned_height >= $2`, int64(chainNetworkID), int64(fromHeight)); delErr != nil {
 			return delErr
 		}
 		return tx.Commit(ctx)
@@ -635,7 +653,7 @@ func (p *IngestPostgresStore) RollbackNetworkFrom(ctx context.Context, chainNetw
 	if _, err := tx.Exec(ctx,
 		`UPDATE indexer_cursor
 		 SET last_scanned_height = $2, last_block_hash = $3, reorg_events = reorg_events + 1, updated_at = NOW()
-		 WHERE chain_network_id = $1`,
+		 WHERE chain_network_id = $1 AND last_scanned_height > $2`,
 		int64(chainNetworkID), int64(fromHeight-1), prevHash,
 	); err != nil {
 		return err
@@ -654,7 +672,7 @@ func (p *IngestPostgresStore) ListDecodedTransfers(ctx context.Context, filter m
 	args := []any{int64(filter.ChainNetworkID)}
 	if filter.TaskKey != "" {
 		args = append(args, filter.TaskKey)
-		conds = append(conds, fmt.Sprintf("ct.task_key = $%d", len(args)))
+		conds = append(conds, fmt.Sprintf("EXISTS (SELECT 1 FROM chain_transfer_task m WHERE m.transfer_id = ct.id AND m.task_key = $%d)", len(args)))
 	}
 	if filter.TokenAddress != "" {
 		args = append(args, filter.TokenAddress)
@@ -673,7 +691,8 @@ func (p *IngestPostgresStore) ListDecodedTransfers(ctx context.Context, filter m
 	query := fmt.Sprintf(
 		`SELECT ct.id, ct.task_key, ct.block_number, ct.tx_hash, tk.contract_address, tk.symbol, tk.decimals,
 		        ct.from_address, ct.to_address, ct.amount::text, ct.transfer_type, ct.event_index,
-		        ct.decoder_name, ct.decoder_version
+		        ct.decoder_name, ct.decoder_version,
+		        ARRAY(SELECT m.task_key FROM chain_transfer_task m WHERE m.transfer_id = ct.id ORDER BY m.task_key COLLATE "C")
 		 FROM chain_transfer ct
 		 JOIN chain_token tk ON tk.id = ct.token_id
 		 WHERE %s
@@ -692,9 +711,10 @@ func (p *IngestPostgresStore) ListDecodedTransfers(ctx context.Context, filter m
 	for rows.Next() {
 		var rowID, blockNum int64
 		var taskKey, amountRaw, transferType string
+		var taskKeys []string
 		tr := model.DecodedTransfer{ChainNetworkID: filter.ChainNetworkID}
 		if err := rows.Scan(&rowID, &taskKey, &blockNum, &tr.TxHash, &tr.TokenAddress, &tr.TokenSymbol, &tr.TokenDecimals,
-			&tr.FromAddress, &tr.ToAddress, &amountRaw, &transferType, &tr.EventIndex, &tr.DecoderName, &tr.DecoderVersion); err != nil {
+			&tr.FromAddress, &tr.ToAddress, &amountRaw, &transferType, &tr.EventIndex, &tr.DecoderName, &tr.DecoderVersion, &taskKeys); err != nil {
 			return nil, err
 		}
 		tr.BlockHeight = uint64(blockNum)
@@ -702,7 +722,7 @@ func (p *IngestPostgresStore) ListDecodedTransfers(ctx context.Context, filter m
 		if v, ok := new(big.Int).SetString(amountRaw, 10); ok {
 			tr.Amount = v
 		}
-		out = append(out, model.StoredTransfer{ID: rowID, TaskKey: taskKey, Transfer: tr})
+		out = append(out, model.StoredTransfer{ID: rowID, TaskKey: taskKey, TaskKeys: taskKeys, Transfer: tr})
 	}
 	return out, rows.Err()
 }

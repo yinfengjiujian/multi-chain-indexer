@@ -16,6 +16,7 @@ import (
 	coreerrors "github.com/yinfengjiujian/multi-chain-indexer/internal/core/errors"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/engine/scope"
+	"github.com/yinfengjiujian/multi-chain-indexer/internal/storage/memory"
 )
 
 // fakeAdapter 为 Ingestor 单测提供可控最新高度。
@@ -88,9 +89,6 @@ type fakeIngestStore struct {
 	records map[string][]model.DecodedRecord
 	cursors map[string]uint64
 	hashes  map[string]string
-	tipH    uint64
-	tipHash string
-	hasTip  bool
 }
 
 // newFakeIngestStore 创建一个空的 fakeIngestStore。
@@ -104,10 +102,15 @@ func newFakeIngestStore() *fakeIngestStore {
 	}
 }
 
-// GetNetworkCursor 返回当前内存网络游标。
-// GetNetworkCursor returns the current in-memory network cursor tip.
-func (st *fakeIngestStore) GetNetworkCursor(context.Context, uint64) (uint64, string, bool, error) {
-	return st.tipH, st.tipHash, st.hasTip, nil
+// GetMountedCursor 返回测试中挂载任务的最低已有游标。
+// GetMountedCursor returns the lowest existing cursor among mounted test tasks.
+func (st *fakeIngestStore) GetMountedCursor(_ context.Context, _ uint64, keys []string) (height uint64, hash string, found bool, err error) {
+	for _, key := range keys {
+		if h, ok := st.cursors[key]; ok && (!found || h < height) {
+			height, hash, found = h, st.hashes[key], true
+		}
+	}
+	return height, hash, found, nil
 }
 
 // GetRawBlock 读取指定高度的区块副本。
@@ -126,12 +129,6 @@ func (st *fakeIngestStore) GetRawBlock(_ context.Context, _ uint64, h uint64) (*
 func (st *fakeIngestStore) SaveIngestBatch(_ context.Context, _ uint64, blocks []model.RawBlock, commits []model.TaskCommit) error {
 	for _, b := range blocks {
 		st.blocks[b.Height] = b
-	}
-	if len(blocks) > 0 {
-		last := blocks[len(blocks)-1]
-		st.tipH = last.Height
-		st.tipHash = last.Hash
-		st.hasTip = true
 	}
 	for _, c := range commits {
 		st.records[c.TaskKey] = append(st.records[c.TaskKey], c.Records...)
@@ -158,18 +155,61 @@ func (st *fakeIngestStore) RollbackNetworkFrom(_ context.Context, _ uint64, from
 		}
 		st.records[key] = kept
 	}
-	if fromHeight == 0 {
-		st.hasTip = false
-		return nil
-	}
-	if prev, ok := st.blocks[fromHeight-1]; ok {
-		st.tipH = prev.Height
-		st.tipHash = prev.Hash
-		st.hasTip = true
-	} else {
-		st.hasTip = false
+	for key, h := range st.cursors {
+		if h < fromHeight {
+			continue
+		}
+		if prev, ok := st.blocks[fromHeight-1]; fromHeight != 0 && ok {
+			st.cursors[key], st.hashes[key] = prev.Height, prev.Hash
+		} else {
+			delete(st.cursors, key)
+			delete(st.hashes, key)
+		}
 	}
 	return nil
+}
+
+// TestMountedCursorResume 验证仅修改挂载任务后可连续续扫，并按挂载任务重扫分叉区块。
+// TestMountedCursorResume verifies consecutive batches and reorg replay after a task is unmounted.
+func TestMountedCursorResume(t *testing.T) {
+	ctx := context.Background()
+	st := memory.NewIngestMemoryStore()
+	sc := &fakeScanner{blocks: map[uint64]model.RawBlock{
+		1: {Height: 1, Hash: "h1"}, 2: {Height: 2, Hash: "h2", ParentHash: "h1"},
+		3: {Height: 3, Hash: "h3", ParentHash: "h2"},
+	}}
+	pl := planner.NewEVMPlanner()
+	newRunner := func(keys ...string) *Ingestor {
+		t.Helper()
+		var tasks []TaskBinding
+		for _, key := range keys {
+			tasks = append(tasks, TaskBinding{TaskKey: key, Scope: scope.NewFullScope(), Decoder: decoder.NewERC20TransferDecoder()})
+		}
+		ing, err := NewIngestor(&fakeAdapter{latest: 4}, sc, sc, pl, pl, finality.NewEVMFinalityPolicy(
+			finality.PolicyOptions{Confirmations: 1, MaxReorgDepth: 2}), st, tasks,
+			IngestorOptions{ChainNetworkID: 1, StartBlock: 1, BatchSize: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ing
+	}
+	syncAt := func(ing *Ingestor, height uint64) {
+		t.Helper()
+		n, err := ing.SyncOnce(ctx)
+		if err != nil || n != 1 || sc.lastPlan.FromHeight != height {
+			t.Fatalf("want batch at %d, got plan=%+v n=%d err=%v", height, sc.lastPlan, n, err)
+		}
+	}
+	syncAt(newRunner("A", "B"), 1)
+	ing := newRunner("A")
+	syncAt(ing, 2)
+	syncAt(ing, 3)
+	sc.blocks[3] = model.RawBlock{Height: 3, Hash: "fork3", ParentHash: "h2"}
+	syncAt(ing, 3)
+	if h, hash, ok, err := st.GetMountedCursor(ctx, 1, []string{"A", "B"}); h != 1 || hash != "h1" || !ok || err != nil {
+		t.Fatalf("re-mounted B should still be at height 1: %d, %q, %t, %v", h, hash, ok, err)
+	}
+	syncAt(newRunner("A", "B"), 2)
 }
 
 // TestIngestorFanOutAndReorgGuard 验证双任务一次拉取内存扇出以及超深 Reorg 安全阀熔断。

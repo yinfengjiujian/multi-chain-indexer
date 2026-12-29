@@ -70,6 +70,7 @@ type DeliveryOutcome struct {
 // DeliveryStore abstracts the persistent webhook delivery queue storage contract.
 type DeliveryStore interface {
 	ListDueDeliveries(ctx context.Context, chainNetworkID uint64, limit int) ([]DueDelivery, error)
+	BeginWebhookDispatch(ctx context.Context, id int64) (bool, error)
 	MarkDeliveryResult(ctx context.Context, id int64, outcome DeliveryOutcome) error
 }
 
@@ -175,6 +176,13 @@ func (w *Worker) RunOnce(ctx context.Context) (int, error) {
 			if raw := w.opts.SecretLookup(item.SecretEnvKey); raw != "" {
 				secret = []byte(raw)
 			}
+		}
+		active, err := w.store.BeginWebhookDispatch(ctx, item.ID)
+		if err != nil {
+			return delivered, err
+		}
+		if !active {
+			continue
 		}
 		res := w.dispatcher.Dispatch(ctx, Target{
 			URL:     item.EndpointURL,

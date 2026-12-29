@@ -63,6 +63,25 @@ func TestAPIEndpoints(t *testing.T) {
 	reg.SetGauge("indexer_up", 1)
 	srv := NewServer(mem, nil, netID).WithMetrics(reg.Handler()).Handler()
 
+	// 回填再次命中已有流水时，筛选结果保留首次来源并展示两个任务。
+	// Backfill matching an existing row preserves the first writer and exposes both memberships.
+	n, err := mem.SaveBackfillBatch(ctx, netID, nil, []model.TaskCommit{{TaskKey: "history", Records: []model.DecodedRecord{
+		{Transfer: &model.DecodedTransfer{ChainNetworkID: netID, BlockHeight: 10, TxHash: "0xt1", EventIndex: "0"}},
+	}}})
+	if err != nil || n != 0 {
+		t.Fatalf("repeat backfill inserted %d: %v", n, err)
+	}
+	hit := httptest.NewRecorder()
+	srv.ServeHTTP(hit, httptest.NewRequest(http.MethodGet, "/api/v1/transfers?task_key=history", nil))
+	var filtered struct{ Items []transferDTO }
+	if err := json.Unmarshal(hit.Body.Bytes(), &filtered); err != nil || len(filtered.Items) != 1 {
+		t.Fatalf("unexpected filtered response: %s (%v)", hit.Body.String(), err)
+	}
+	if row := filtered.Items[0]; row.TxHash != "0xt1" || row.TaskKey != "erc20_all" ||
+		len(row.TaskKeys) != 2 || row.TaskKeys[0] != "erc20_all" || row.TaskKeys[1] != "history" {
+		t.Fatalf("unexpected task membership: %+v", row)
+	}
+
 	// /healthz
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))

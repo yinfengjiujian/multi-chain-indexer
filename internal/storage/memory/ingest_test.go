@@ -4,11 +4,73 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"strings"
 	"testing"
 
 	coreerrors "github.com/yinfengjiujian/multi-chain-indexer/internal/core/errors"
 	"github.com/yinfengjiujian/multi-chain-indexer/internal/core/model"
 )
+
+// TestEVMTransferPositions 验证两种写入顺序均保留不同位置的同额日志和独立原生转账。
+// TestEVMTransferPositions preserves equal-valued logs and distinct native traces in both ingestion orders.
+func TestEVMTransferPositions(t *testing.T) {
+	for _, first := range []string{"live", "backfill"} {
+		t.Run(first, func(t *testing.T) {
+			ctx := context.Background()
+			st := NewIngestMemoryStore()
+			netID, err := st.EnsureNetwork(ctx, model.NetworkIdentity{ChainType: model.ChainTypeEVM, Network: "test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var logs []model.DecodedRecord
+			for _, idx := range []string{"14", "15", "tx", "alc:internal:0", "alc:internal:1"} {
+				tr := &model.DecodedTransfer{ChainNetworkID: netID, TxHash: "hash", BlockHeight: 1, EventIndex: idx,
+					TokenAddress: "token", FromAddress: "from", ToAddress: "to", Amount: big.NewInt(23), TransferType: model.TransferTypeToken}
+				if len(logs) >= 2 {
+					tr.TokenAddress, tr.TransferType = model.NativeTokenAddress, model.TransferTypeNative
+				}
+				logs = append(logs, model.DecodedRecord{Transfer: tr})
+			}
+			blocks := []model.RawBlock{{ChainNetworkID: netID, Height: 1, Hash: "block"}}
+			live := func() {
+				if err := st.SaveIngestBatch(ctx, netID, blocks, []model.TaskCommit{{TaskKey: "live", Records: logs[:3]}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			backfill := func(want uint64) {
+				n, err := st.SaveBackfillBatch(ctx, netID, blocks, []model.TaskCommit{{TaskKey: "backfill", Records: logs}})
+				if n != want || err != nil {
+					t.Fatalf("inserted %d want %d: %v", n, want, err)
+				}
+			}
+			if first == "live" {
+				live()
+				backfill(2)
+			} else {
+				backfill(5)
+				live()
+			}
+			backfill(0)
+			rows, err := st.ListDecodedTransfers(ctx, model.DecodedTransferFilter{ChainNetworkID: netID, Limit: 10})
+			if err != nil || len(rows) != 5 {
+				t.Fatalf("expected five positions, got %v: %v", rows, err)
+			}
+			for taskKey, want := range map[string]int{"live": 3, "backfill": 5, "unmatched": 0} {
+				hits, err := st.ListDecodedTransfers(ctx, model.DecodedTransferFilter{ChainNetworkID: netID, TaskKey: taskKey})
+				if err != nil || len(hits) != want {
+					t.Fatalf("filter %s returned %d rows, want %d: %v", taskKey, len(hits), want, err)
+				}
+				if taskKey == "live" {
+					for _, row := range hits {
+						if row.TaskKey != first || len(row.TaskKeys) != 2 || row.TaskKeys[0] != "backfill" || row.TaskKeys[1] != "live" {
+							t.Fatalf("lost first writer or memberships: %+v", row)
+						}
+					}
+				}
+			}
+		})
+	}
+}
 
 // TestIngestMemoryStoreIdempotencyKeysetAndRollback 验证防混库、幂等写入、Keyset 翻页与分叉回滚。
 // TestIngestMemoryStoreIdempotencyKeysetAndRollback verifies network mismatch check, idempotency, keyset paging, and rollback.
@@ -107,8 +169,8 @@ func TestIngestMemoryStoreIdempotencyKeysetAndRollback(t *testing.T) {
 		t.Fatalf("expected no pending tokens after update, got %+v err=%v", pendingAfter, err)
 	}
 
-	// 验证反向防重：先回填 alc: 记录，后执行实时扫描（不同 task_key + 规范序号）仍必须去重跳过。
-	// Verify reverse-order dedup: alc: backfill written first prevents subsequent live ingest with a different task_key.
+	// 历史不透明 ID 不足以判定其身份，不能屏蔽后续实时日志。
+	// Legacy opaque IDs are not proof of identity and must not hide subsequent live logs.
 	alcBackfill := []model.TaskCommit{{
 		TaskKey: "bf_alchemy",
 		Records: []model.DecodedRecord{{
@@ -158,8 +220,8 @@ func TestIngestMemoryStoreIdempotencyKeysetAndRollback(t *testing.T) {
 			revCount++
 		}
 	}
-	if revCount != 1 {
-		t.Fatalf("expected exactly 1 row for 0xrev across backfill->live, got %d", revCount)
+	if revCount != 2 {
+		t.Fatalf("expected opaque and canonical rows for 0xrev across backfill->live, got %d", revCount)
 	}
 
 	// 验证命中监听地址时自动入队 webhook_delivery（跳过未订阅 transfer 的端点与重复交易）。
@@ -200,8 +262,17 @@ func TestIngestMemoryStoreIdempotencyKeysetAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(deliveries) != 1 || deliveries[0].EndpointName != "hook-transfer" || deliveries[0].EventID != "1:0xwatch_tx:2" {
+	if len(deliveries) != 1 || deliveries[0].EndpointName != "hook-transfer" || !strings.HasPrefix(deliveries[0].EventID, "1:0xwatch_tx:2:") {
 		t.Fatalf("expected 1 webhook delivery for hook-transfer, got %+v", deliveries)
+	}
+	if err := st.RollbackNetworkFrom(ctx, netID, 10); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.ListWebhookDeliveries(ctx, netID, "pending", 20); err != nil || len(got) != 0 {
+		t.Fatalf("unsent orphan must not dispatch: %+v err=%v", got, err)
+	}
+	if err := st.RetryWebhookDelivery(ctx, netID, deliveries[0].ID); !errors.Is(err, coreerrors.ErrNotFound) {
+		t.Fatalf("orphan retry: %v", err)
 	}
 
 	// 验证波场 TRC-20 代币占位标签与 EVM 区分（写入 token_type == "TRC20"）。

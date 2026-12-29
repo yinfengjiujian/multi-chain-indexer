@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -176,13 +177,27 @@ func (s *SolanaScanner) FetchEvents(ctx context.Context, plan model.QueryPlan) (
 			if sig == "" {
 				continue
 			}
+			var mints map[string]string
+			if wantSPL && tx.Meta != nil {
+				mints = accountMints(tx.Transaction.Message.AccountKeys, tx.Meta)
+			}
+			collect := func(evIdx string, inst solclient.Instruction) error {
+				ev, ok, err := parseInstruction(s.opts.ChainNetworkID, slot, blkHash, sig, uint(txIdx), evIdx, inst, wantSPL, wantNative, mintSet, mints)
+				if err != nil {
+					return fmt.Errorf("slot %d tx %s instruction %s: %w", slot, sig, evIdx, err)
+				}
+				if ok {
+					out = append(out, ev)
+				}
+				return nil
+			}
 
 			// 1) 提取顶层指令（event_index 形如 "0"、"1"）。
 			// 1) Extract top-level instructions (event_index formatted as "0", "1", ...).
 			for iIdx, inst := range tx.Transaction.Message.Instructions {
 				evIdx := strconv.Itoa(iIdx)
-				if ev, ok := parseInstruction(s.opts.ChainNetworkID, slot, blkHash, sig, uint(txIdx), evIdx, inst, wantSPL, wantNative, mintSet); ok {
-					out = append(out, ev)
+				if err := collect(evIdx, inst); err != nil {
+					return nil, err
 				}
 			}
 			// 2) 提取 CPI 内部指令（event_index 形如 "0:0"、"0:1"）。
@@ -191,8 +206,8 @@ func (s *SolanaScanner) FetchEvents(ctx context.Context, plan model.QueryPlan) (
 				for _, grp := range tx.Meta.InnerInstructions {
 					for subIdx, inst := range grp.Instructions {
 						evIdx := fmt.Sprintf("%d:%d", grp.Index, subIdx)
-						if ev, ok := parseInstruction(s.opts.ChainNetworkID, slot, blkHash, sig, uint(txIdx), evIdx, inst, wantSPL, wantNative, mintSet); ok {
-							out = append(out, ev)
+						if err := collect(evIdx, inst); err != nil {
+							return nil, err
 						}
 					}
 				}
@@ -200,6 +215,28 @@ func (s *SolanaScanner) FetchEvents(ctx context.Context, plan model.QueryPlan) (
 		}
 	}
 	return out, nil
+}
+
+// accountMints 合并交易前后余额，存在冲突的账户用空字符串标记。
+// accountMints merges pre/post balances, marking conflicting accounts with an empty mint.
+func accountMints(keys []solclient.AccountKey, meta *solclient.TransactionMeta) map[string]string {
+	mints := make(map[string]string)
+	for _, balances := range [][]solclient.TokenBalance{meta.PreTokenBalances, meta.PostTokenBalances} {
+		for _, b := range balances {
+			if b.AccountIndex == nil || *b.AccountIndex < 0 || *b.AccountIndex >= len(keys) {
+				continue
+			}
+			key, mint := keys[*b.AccountIndex].Pubkey, strings.TrimSpace(b.Mint)
+			if key == "" || mint == "" {
+				continue
+			}
+			if prev, exists := mints[key]; exists && prev != mint {
+				mint = ""
+			}
+			mints[key] = mint
+		}
+	}
+	return mints
 }
 
 // parseInstruction 解析单条 jsonParsed Solana 指令为 SPL 或原生 SOL RawEvent。
@@ -212,13 +249,16 @@ func parseInstruction(
 	inst solclient.Instruction,
 	wantSPL, wantNative bool,
 	mintSet map[string]struct{},
-) (model.RawEvent, bool) {
+	mints map[string]string,
+) (model.RawEvent, bool, error) {
 	if len(inst.Parsed) == 0 || string(inst.Parsed) == "null" {
-		return model.RawEvent{}, false
+		return model.RawEvent{}, false, nil
 	}
 	var body solclient.ParsedBody
-	if err := json.Unmarshal(inst.Parsed, &body); err != nil {
-		return model.RawEvent{}, false
+	dec := json.NewDecoder(bytes.NewReader(inst.Parsed))
+	dec.UseNumber()
+	if err := dec.Decode(&body); err != nil {
+		return model.RawEvent{}, false, nil
 	}
 	prog := strings.ToLower(strings.TrimSpace(inst.Program))
 	progID := strings.TrimSpace(inst.ProgramID)
@@ -230,7 +270,7 @@ func parseInstruction(
 		to := infoStr(body.Info, "destination")
 		lamports, ok := infoBigInt(body.Info, "lamports")
 		if !ok || lamports.Sign() <= 0 || from == "" || to == "" {
-			return model.RawEvent{}, false
+			return model.RawEvent{}, false, nil
 		}
 		return model.RawEvent{
 			ChainNetworkID: netID,
@@ -247,26 +287,17 @@ func parseInstruction(
 				To:       to,
 				Lamports: lamports,
 			},
-		}, true
+		}, true, nil
 	}
 
 	// SPL Token / Token-2022 transfer 与 transferChecked 指令。
 	// SPL Token / Token-2022 transfer and transferChecked instructions.
 	if wantSPL && (prog == "spl-token" || prog == "spl-token-2022" || progID == TokenProgramID || progID == Token2022ProgramID) {
 		if body.Type != "transfer" && body.Type != "transferChecked" {
-			return model.RawEvent{}, false
+			return model.RawEvent{}, false, nil
 		}
 		from := infoStr(body.Info, "source")
 		to := infoStr(body.Info, "destination")
-		mint := infoStr(body.Info, "mint")
-		if mint == "" {
-			mint = progID
-		}
-		if len(mintSet) > 0 {
-			if _, ok := mintSet[mint]; !ok {
-				return model.RawEvent{}, false
-			}
-		}
 		var (
 			amt *big.Int
 			ok  bool
@@ -280,7 +311,26 @@ func parseInstruction(
 			amt, ok = infoBigInt(body.Info, "amount")
 		}
 		if !ok || amt.Sign() <= 0 || from == "" || to == "" {
-			return model.RawEvent{}, false
+			return model.RawEvent{}, false, nil
+		}
+		mint := infoStr(body.Info, "mint")
+		if mint == "" {
+			for _, account := range []string{from, to} {
+				if candidate, found := mints[account]; found {
+					if candidate == "" || (mint != "" && mint != candidate) {
+						return model.RawEvent{}, false, fmt.Errorf("conflicting SPL transfer mint for accounts %s and %s", from, to)
+					}
+					mint = candidate
+				}
+			}
+			if mint == "" {
+				return model.RawEvent{}, false, fmt.Errorf("missing SPL transfer mint for accounts %s and %s", from, to)
+			}
+		}
+		if len(mintSet) > 0 {
+			if _, ok := mintSet[mint]; !ok {
+				return model.RawEvent{}, false, nil
+			}
 		}
 		return model.RawEvent{
 			ChainNetworkID: netID,
@@ -299,9 +349,9 @@ func parseInstruction(
 				To:     to,
 				Amount: amt,
 			},
-		}, true
+		}, true, nil
 	}
-	return model.RawEvent{}, false
+	return model.RawEvent{}, false, nil
 }
 
 // resolveWantedTypes 解析 QueryPlan 需要采集的 Solana 事件类别（空集合默认采集 SPL 与原生 SOL）。
@@ -339,11 +389,8 @@ func buildMintSet(fullScan bool, mints []string) map[string]struct{} {
 // infoStr 从指令 info map 中读取去除首尾空格的字符串值。
 // infoStr reads a trimmed string field from an instruction info map.
 func infoStr(m map[string]any, key string) string {
-	v, ok := m[key]
-	if !ok || v == nil {
-		return ""
-	}
-	return strings.TrimSpace(fmt.Sprint(v))
+	s, _ := m[key].(string)
+	return strings.TrimSpace(s)
 }
 
 // infoBigInt 安全将 JSON 数字或十进制字符串解析为 *big.Int。
@@ -357,16 +404,10 @@ func infoBigInt(m map[string]any, key string) (*big.Int, bool) {
 	case string:
 		n, good := new(big.Int).SetString(strings.TrimSpace(x), 10)
 		return n, good
-	case float64:
-		if x < 0 {
-			return nil, false
-		}
-		return big.NewInt(int64(x)), true
 	case json.Number:
 		n, good := new(big.Int).SetString(strings.TrimSpace(x.String()), 10)
 		return n, good
 	default:
-		n, good := new(big.Int).SetString(strings.TrimSpace(fmt.Sprint(x)), 10)
-		return n, good
+		return nil, false
 	}
 }

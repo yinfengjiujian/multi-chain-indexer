@@ -227,6 +227,7 @@ onMounted(() => {
           <option value="retrying">retrying</option>
           <option value="delivered">delivered</option>
           <option value="failed">failed</option>
+          <option value="revoked">revoked（链重组作废）</option>
         </select>
       </div>
     </div>
@@ -260,14 +261,14 @@ onMounted(() => {
             </td>
             <td>
               <button
-                v-if="d.status !== 'delivered'"
+                v-if="d.status !== 'delivered' && d.status !== 'revoked'"
                 type="button"
                 class="mini-btn"
                 @click="handleRetry(d)"
               >
                 立即重试
               </button>
-              <span v-else style="color: var(--muted); font-size: 12px">已完成</span>
+              <span v-else style="color: var(--muted); font-size: 12px">{{ d.status === 'revoked' ? '已作废' : '已完成' }}</span>
             </td>
           </tr>
         </tbody>

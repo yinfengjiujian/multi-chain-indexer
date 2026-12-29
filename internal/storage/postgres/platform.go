@@ -94,7 +94,15 @@ func (p *IngestPostgresStore) ListDueWebhookDeliveries(ctx context.Context, chai
 	return out, rows.Err()
 }
 
-// UpdateWebhookDeliveryResult 写回 Webhook 投递结果、状态、HTTP 状态码与下次重试时间。
+// BeginWebhookDispatch 在发送前持久化可能已发送标记，回滚已作废时拒绝发送。
+// BeginWebhookDispatch durably marks possible delivery before HTTP and rejects revoked work.
+func (p *IngestPostgresStore) BeginWebhookDispatch(ctx context.Context, id int64) (bool, error) {
+	tag, err := p.pool.Exec(ctx, `UPDATE webhook_delivery SET dispatch_started = TRUE
+		WHERE id = $1 AND status IN ('pending', 'retrying')`, id)
+	return tag.RowsAffected() != 0, err
+}
+
+// UpdateWebhookDeliveryResult 写回 Webhook 投递结果，但不复活已作废的记录。
 // UpdateWebhookDeliveryResult persists delivery status, attempt count, HTTP status, error, and next_retry_at.
 func (p *IngestPostgresStore) UpdateWebhookDeliveryResult(
 	ctx context.Context,
@@ -113,7 +121,7 @@ func (p *IngestPostgresStore) UpdateWebhookDeliveryResult(
 		     last_error = $5,
 		     next_retry_at = $6,
 		     updated_at = NOW()
-		 WHERE id = $1`,
+		 WHERE id = $1 AND status <> 'revoked'`,
 		id, status, attemptCount, httpStatus, lastErr, nextRetryAt,
 	)
 	return err

@@ -20,6 +20,7 @@
    如果每个用户刷新页面都去请求 Alchemy / Infura / TronGrid，不仅延迟高、容易触发 `429` 限流，商业额度账单也会失控。索引器做到 **“每块只采集 1 次 → 内存扇出多任务 → 入库供业务高并发查询”**，把外部 RPC 成本压到最低。
 3. **链上不会主动通知业务，还会分叉与漏单**
    - **主动推送**：命中监听地址（`watched_address`）时，同事务自动入队并以 **HMAC-SHA256 签名 Webhook** 推送并退避重试（充币上账、订单确认、告警联动）。
+   - **重组通知协议**：`eventType=transfer` 表示本次入链，`eventId` 是不透明投递幂等键。链重组时，未开始发送的通知直接作废；可能已发送的通知向原端点追加 `transfer.reverted`，用 `revertsEventId` 引用原通知。接收方需原子记账、按 `eventId` 去重并持久保存撤销标记：即使撤销先到，也不能再处理迟到的原通知。重新入链会产生新的 `eventId`。升级前请先停旧 Worker，再迁移和启动。
    - **数据可靠**：内建确认数缓冲 / `finalized` 固化高度、`parentHash` **Reorg 自动回滚与深度安全阀**、断点续扫游标及全局硬唯一索引防重，避免漏单或重复入账。
 4. **屏蔽多链差异，业务只对接一套模型与 API**
    以太坊是 `0x` + JSON-RPC + Log，波场是 `T...`（区分大小写 Base58）+ HTTP API，Solana 则是 Slot + 指令。本平台把异构链统一清洗为同一套 `chain_transfer` 表结构与 REST API，新增链时业务方几乎无需改代码。
@@ -33,7 +34,7 @@
   - `internal/core/{model,ports,errors}`：跨链统一模型、`IngestStore` / `QueryStore` / `AdminStore` / `BackfillStore` / `GapStore` / `ChainAdapter` / `Scope` / `Decoder` 接口与 8 类哨兵错误（含 `ErrHistoryPruned`）。
   - `internal/engine/{registry,scope,runner,scheduler,backfill}`：静态注册表、4 个内置 Scope（`full`/`contract`/`address`/`composite` + `AddressScope` 增量热加载 `reload.go`）、单链多任务扇出 `Ingestor`（含 `resolveInitialStartBlock` 起步高度接线、`gap_policy: halt | skip_and_record` 缺口策略）、`ErrReorgTooDeep` 安全阀、多链并发隔离 `Scheduler`（遇 `4444` 裁剪历史退避告警）与双模式独立历史回填 `backfill.Worker`（RPC 区间 + 插件化 `HistoryProviderRegistry`，专用 `backfill:<network>` 建议锁保护，支持 `--mode=api` 独立执行回填且不触碰 `indexer_cursor`）。
   - `internal/chains/evm/{client,planner,scanner,decoder,mapper,finality,tokenmeta,blocktime,alchemy}`：错误分类（含 EIP-4444 `4444` / `-32701`）与退避重试、`FailoverClient` 主备多 RPC 故障切换（`rpc_urls` 冷却与归档兜底）、批量拉头、原生 ETH 按需扫描、二分拆批、`erc20_transfer@v1` / `erc721_transfer@v1` / `native_transfer@v1` 解码、查询计划合并（分离原生全扫与日志合约白名单）、`finalized` 标签、回滚深度保护、ERC-20 元信息解析与 Worker（`tokenmeta`）、时间戳二分换算高度（`blocktime`）及限速 Alchemy 全历史客户端（`alchemy`）。
-  - `internal/storage/{postgres,memory}` + `migrations/{001_init_core,002_platform_tables,003_backfill_jobs,004_sync_gaps,005_transfer_global_unique}.sql`：7 张核心表 + 4 张平台扩展表 + `backfill_job` 回填任务表 + `sync_gap` 同步缺口表 + `uidx_chain_transfer_canonical_event` 全局硬唯一索引（纯中文表/字段注释、`ON DELETE CASCADE`、`NUMERIC(78,0)`、Keyset 组合索引、Advisory Lock、全局双向 `alc:` 防重遇重复静默跳过、`EnsureNetwork` 防混库校验、`SyncTasks`、`AdminStore`、`BackfillStore` 与 `GapStore`）。
+  - `internal/storage/{postgres,memory}` + `migrations/{001_init_core,002_platform_tables,003_backfill_jobs,004_sync_gaps,005_transfer_global_unique}.sql`：7 张核心表 + 4 张平台扩展表 + `backfill_job` 回填任务表 + `sync_gap` 同步缺口表 + `uidx_chain_transfer_canonical_event` 全局硬唯一索引（纯中文表/字段注释、`ON DELETE CASCADE`、`NUMERIC(78,0)`、Keyset 组合索引、Advisory Lock、跨任务事件位置去重、`EnsureNetwork` 防混库校验、`SyncTasks`、`AdminStore`、`BackfillStore` 与 `GapStore`）。
   - `internal/webhook/`：HMAC-SHA256 签名（`X-Indexer-Signature`）、指数退避重试投递器与 DB 持久化队列 Worker（均已接入优雅停机）。
   - `internal/observability/{logging,metrics}`：`slog` text/json + URL 脱敏、零依赖 Prometheus 文本格式 `/metrics`（含 `indexer_rpc_failovers_total`、`indexer_sync_gaps_total`）。
   - `internal/api`：纯标准库 `net/http` 提供 `/healthz`、`/metrics`、HMAC-SHA256 登录鉴权（`/api/v1/auth/*`）、查询接口（`/api/v1/{chains,status,tasks,transfers}`）、管理 CRUD（`/api/v1/{watched-addresses,webhooks,webhook-deliveries,failed-events}`）、双模式回填接口（`/api/v1/{backfill-config,backfill-jobs}`）以及同步缺口接口（`/api/v1/sync-gaps`）。
@@ -142,7 +143,7 @@ docker compose config -q
 | `GET /api/v1/chains` | 列出当前已注册的全部链网络（`?network=` 支持多链切换） |
 | `GET /api/v1/status?network=` | 当前网络游标高度、哈希、链头高度与延迟 |
 | `GET /api/v1/tasks?network=` | 任务配置列表、各任务游标高度与累计 Reorg 回滚次数 |
-| `GET /api/v1/transfers?network=&task_key=&token=&address=&limit=&cursor_block=&cursor_id=` | Keyset 游标分页查询解码后的转账记录 |
+| `GET /api/v1/transfers?network=&task_key=&token=&address=&limit=&cursor_block=&cursor_id=` | Keyset 分页；`task_key` 筛选该任务的全部命中流水。`taskKey` 为首次写入任务，`taskKeys` 为已记录的全部命中任务。006 迁移仅能从旧数据恢复首次来源，重扫可补齐其他命中。 |
 | `GET/POST /api/v1/watched-addresses`、`PATCH/DELETE /api/v1/watched-addresses/{id}` | 监听地址增删改查与启停（供 `AddressReloader` 热加载） |
 | `GET/POST /api/v1/webhooks`、`PATCH/DELETE /api/v1/webhooks/{id}` | Webhook 端点配置（仅存 `secretEnvKey` 环境变量名） |
 | `GET /api/v1/webhook-deliveries`、`POST /api/v1/webhook-deliveries/{id}/retry` | Webhook 投递审计日志查询与失败一键重试 |
@@ -160,16 +161,16 @@ docker compose config -q
 ### 起始区块 `start_block` 与断点续扫规则（ETH / TRON 通用）
 
 所有链家族共用同一套 `resolveInitialStartBlock` + `indexer_cursor` 游标逻辑：
-- **`start_block: 0`（默认）**：数据库 `indexer_cursor` 尚无该链游标时，从**最新安全块**开始采集（EVM 为确认缓冲/finalized 头，TRON 为 solidified 固化块）。
+- **`start_block: 0`（默认）**：该链当前挂载的任务均无游标时，从**最新安全块**开始采集（EVM 为确认缓冲/finalized 头，TRON 为 solidified 固化块）。
 - **`start_block: > 0`**：首次无游标时从指定高度开始（同一条链开启多个任务时，取所有启用任务中**最小的非零 `start_block`**）。
-- **已有游标后重启**：**永远优先从数据库 `indexer_cursor` 记录的 `last_scanned_height + 1` 继续追到最新安全块**，不会因为修改 `start_block` 而倒退重扫。
+- **已有游标后重启**：只在该链**当前挂载任务的已有游标**中取最低 `last_scanned_height`，从下一块续扫。停用或移除的任务不会拖住其他任务；重新挂载落后的任务时，它的游标会重新参与选择。
 - **想补老区间怎么办**：不要动主游标，直接使用管理后台「补历史 (RPC / Alchemy)」回填（会自动去重合并）；测试库若确实想彻底重扫，需先清空对应链在 `indexer_cursor` 中的记录后再重启。
 
 ### 补历史自动去重说明
 
 两种回填模式在 `SaveBackfillBatch` 入库前**都会自动与实时扫描已入库的数据合并去重**（不重复存储同一笔转账，同时保留 `task_key` 用于来源追溯）：
-- **标准日志 / 原生转账（RPC 区间 & Alchemy `external`/`erc20`/`erc721`）**：Alchemy 的 `uniqueId` 自动归一化为真实 `logIndex` 或 `"tx"`，跨任务按 `(chain_network_id, transaction_id, event_index)` 自动去重。
-- **内部转账等无标准日志序号记录（`alc:` 前缀）**：按 `(chain_network_id, transaction_id, token_id, from_address, to_address, amount, transfer_type)` 业务五元组自动兜底去重。
+- **EVM 日志**：ERC-20/721 使用区块内的 `logIndex`，而不是金额和地址。Alchemy 未提供明确的日志位置时，按交易回执匹配，无法唯一定位则整页报错。实时和回填无论何者先写，都按 `(chain_network_id, transaction_id, event_index)` 去重。
+- **EVM 原生转账**：外层转账使用 `tx`，内部转账保留独立的 `alc:<uniqueId>`。历史不透明 ID 不会屏蔽规范日志；既有此类记录需核对回执后再清理，不会自动合并。
 
 ---
 

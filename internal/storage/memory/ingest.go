@@ -79,6 +79,9 @@ type IngestMemoryStore struct {
 	// 唯一键 -> 已落库转账记录（幂等去重）。
 	// Deduplicated transfers indexed by composite key.
 	transfers map[ingestTransferKey]model.StoredTransfer
+	// 每条规范流水命中的任务集合。
+	// Task memberships for each canonical transfer.
+	transferTasks map[int64]map[string]struct{}
 	// 按写入顺序保存的转账记录切片（供查询过滤与排序）。
 	// Ordered slice of stored transfers for queries.
 	transferRows []model.StoredTransfer
@@ -117,16 +120,17 @@ type networkMeta struct {
 // NewIngestMemoryStore creates an empty IngestMemoryStore instance.
 func NewIngestMemoryStore() *IngestMemoryStore {
 	return &IngestMemoryStore{
-		nextNetID:   1,
-		nextRowID:   1,
-		networks:    make(map[string]networkMeta),
-		tasks:       make(map[string]model.TaskSpec),
-		blocks:      make(map[ingestBlockKey]model.RawBlock),
-		netCursors:  make(map[uint64]networkCursor),
-		taskCursors: make(map[string]networkCursor),
-		tokens:      make(map[string]model.TokenMeta),
-		transfers:   make(map[ingestTransferKey]model.StoredTransfer),
-		nextAdminID: 1,
+		nextNetID:     1,
+		nextRowID:     1,
+		networks:      make(map[string]networkMeta),
+		tasks:         make(map[string]model.TaskSpec),
+		blocks:        make(map[ingestBlockKey]model.RawBlock),
+		netCursors:    make(map[uint64]networkCursor),
+		taskCursors:   make(map[string]networkCursor),
+		tokens:        make(map[string]model.TokenMeta),
+		transfers:     make(map[ingestTransferKey]model.StoredTransfer),
+		transferTasks: make(map[int64]map[string]struct{}),
+		nextAdminID:   1,
 	}
 }
 
@@ -175,6 +179,22 @@ func (m *IngestMemoryStore) GetNetworkCursor(_ context.Context, chainNetworkID u
 		return 0, "", false, nil
 	}
 	return c.height, c.hash, true, nil
+}
+
+// GetMountedCursor 仅在指定网络的挂载任务中选择最低已有游标。
+// GetMountedCursor selects the lowest existing cursor among the mounted tasks on the network.
+func (m *IngestMemoryStore) GetMountedCursor(_ context.Context, chainNetworkID uint64, taskKeys []string) (uint64, string, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var lowest networkCursor
+	var found bool
+	for _, key := range taskKeys {
+		cur, ok := m.taskCursors[fmt.Sprintf("%d:%s", chainNetworkID, key)]
+		if ok && (!found || cur.height < lowest.height) {
+			lowest, found = cur, true
+		}
+	}
+	return lowest.height, lowest.hash, found, nil
 }
 
 // GetRawBlock 读取指定链网络与高度的区块副本；不存在时返回 (nil, nil)。
@@ -241,9 +261,10 @@ func (m *IngestMemoryStore) saveBatch(chainNetworkID uint64, blocks []model.RawB
 			if _, exists := m.transfers[k]; exists {
 				continue
 			}
-			// 全局双向防重：无论实时扫描还是历史回填、无论先后顺序或 task_key 是否相同，同一笔转账最多入库一次。
-			// Global bidirectional deduplication across live ingest, backfill, task_key values, and alc: vs canonical formats.
-			if m.hasDuplicateTransferLocked(chainNetworkID, rec.Transfer) {
+			// 转账位置跨任务唯一，不依赖实时与回填的写入顺序。
+			// Transfer identity is shared across tasks regardless of live/backfill order.
+			if id := m.duplicateTransferIDLocked(chainNetworkID, chainType, rec.Transfer); id != 0 {
+				m.transferTasks[id][c.TaskKey] = struct{}{}
 				continue
 			}
 			cp := *rec.Transfer
@@ -253,6 +274,7 @@ func (m *IngestMemoryStore) saveBatch(chainNetworkID uint64, blocks []model.RawB
 			row := model.StoredTransfer{ID: m.nextRowID, TaskKey: c.TaskKey, Transfer: cp}
 			m.nextRowID++
 			m.transfers[k] = row
+			m.transferTasks[row.ID] = map[string]struct{}{c.TaskKey: {}}
 			m.transferRows = append(m.transferRows, row)
 			insertedCount++
 
@@ -268,7 +290,7 @@ func (m *IngestMemoryStore) saveBatch(chainNetworkID uint64, blocks []model.RawB
 
 			// 命中已启用监听地址时，自动为订阅了 transfer 的启用 Webhook 端点入队待投递记录。
 			// Automatically enqueue pending webhook deliveries when a newly inserted transfer hits an enabled watched address.
-			m.enqueueWebhookIfWatchedLocked(chainNetworkID, c.TaskKey, source, &cp)
+			m.enqueueWebhookIfWatchedLocked(chainNetworkID, c.TaskKey, source, &cp, row.ID)
 		}
 		if updateCursor {
 			tcKey := fmt.Sprintf("%d:%s", chainNetworkID, c.TaskKey)
@@ -283,7 +305,7 @@ func (m *IngestMemoryStore) saveBatch(chainNetworkID uint64, blocks []model.RawB
 
 // enqueueWebhookIfWatchedLocked 在持有写锁时检查监听地址命中并幂等追加内存 webhook_delivery 记录。
 // enqueueWebhookIfWatchedLocked checks watched addresses and idempotently appends pending webhook deliveries while holding m.mu.
-func (m *IngestMemoryStore) enqueueWebhookIfWatchedLocked(chainNetworkID uint64, taskKey, source string, tr *model.DecodedTransfer) {
+func (m *IngestMemoryStore) enqueueWebhookIfWatchedLocked(chainNetworkID uint64, taskKey, source string, tr *model.DecodedTransfer, transferID int64) {
 	if len(m.watched) == 0 || len(m.endpoints) == 0 {
 		return
 	}
@@ -310,7 +332,7 @@ func (m *IngestMemoryStore) enqueueWebhookIfWatchedLocked(chainNetworkID uint64,
 	if tr.Amount != nil {
 		amountStr = tr.Amount.String()
 	}
-	eventID := fmt.Sprintf("%d:%s:%s", chainNetworkID, tr.TxHash, tr.EventIndex)
+	eventID := fmt.Sprintf("%d:%s:%s:%d", chainNetworkID, tr.TxHash, tr.EventIndex, transferID)
 	payloadBytes, err := json.Marshal(map[string]any{
 		"eventType":      "transfer",
 		"eventId":        eventID,
@@ -390,8 +412,11 @@ func (m *IngestMemoryStore) RollbackNetworkFrom(_ context.Context, chainNetworkI
 		}
 	}
 	kept := m.transferRows[:0]
+	orphaned := make(map[string]bool)
 	for _, row := range m.transferRows {
 		if row.Transfer.ChainNetworkID == chainNetworkID && row.Transfer.BlockHeight >= fromHeight {
+			orphaned[fmt.Sprintf("%d:%s:%s:%d", chainNetworkID, row.Transfer.TxHash, row.Transfer.EventIndex, row.ID)] = true
+			delete(m.transferTasks, row.ID)
 			delete(m.transfers, ingestTransferKey{
 				networkID:  chainNetworkID,
 				taskKey:    row.TaskKey,
@@ -403,14 +428,57 @@ func (m *IngestMemoryStore) RollbackNetworkFrom(_ context.Context, chainNetworkI
 		kept = append(kept, row)
 	}
 	m.transferRows = kept
+	for i := range m.deliveries {
+		d := &m.deliveries[i]
+		if !orphaned[d.EventID] || d.Status == "revoked" {
+			continue
+		}
+		started := d.DispatchStarted || d.AttemptCount > 0 || d.Status == "delivered"
+		d.Status, d.NextRetryAt, d.UpdatedAt = "revoked", nil, time.Now().UTC()
+		if started {
+			var payload map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(d.Payload), &payload); err != nil {
+				return err
+			}
+			revertID := "revert:" + d.EventID
+			payload["eventType"] = json.RawMessage(`"transfer.reverted"`)
+			payload["revertsEventId"], _ = json.Marshal(d.EventID)
+			payload["eventId"], _ = json.Marshal(revertID)
+			body, err := json.Marshal(payload)
+			if err != nil {
+				return err
+			}
+			m.deliveries = append(m.deliveries, model.WebhookDelivery{ID: m.nextAdminID,
+				EndpointID: d.EndpointID, EndpointName: d.EndpointName, EndpointURL: d.EndpointURL,
+				ChainNetworkID: chainNetworkID, TaskKey: d.TaskKey, EventID: revertID,
+				Payload: string(body), Status: "pending", CreatedAt: d.UpdatedAt, UpdatedAt: d.UpdatedAt})
+			m.nextAdminID++
+		}
+	}
 
+	// 仅回退位于回滚区间内的任务游标；落后的任务不能被推进到分叉点。
+	// Rewind only cursors inside the rolled-back range; never advance a lagging task to the fork point.
+	prefix := fmt.Sprintf("%d:", chainNetworkID)
+	prev, hasPrev := m.blocks[ingestBlockKey{networkID: chainNetworkID, height: fromHeight - 1}]
+	for key, tc := range m.taskCursors {
+		if !strings.HasPrefix(key, prefix) || tc.height < fromHeight {
+			continue
+		}
+		if fromHeight == 0 || !hasPrev {
+			delete(m.taskCursors, key)
+		} else {
+			tc.height, tc.hash = prev.Height, prev.Hash
+			tc.reorgEvents++
+			m.taskCursors[key] = tc
+		}
+	}
 	cur := m.netCursors[chainNetworkID]
 	cur.reorgEvents++
 	if fromHeight == 0 {
 		delete(m.netCursors, chainNetworkID)
 		return nil
 	}
-	if prev, ok := m.blocks[ingestBlockKey{networkID: chainNetworkID, height: fromHeight - 1}]; ok {
+	if hasPrev {
 		cur.height = prev.Height
 		cur.hash = prev.Hash
 		m.netCursors[chainNetworkID] = cur
@@ -437,7 +505,7 @@ func (m *IngestMemoryStore) ListDecodedTransfers(_ context.Context, filter model
 		if filter.ChainNetworkID != 0 && tr.ChainNetworkID != filter.ChainNetworkID {
 			continue
 		}
-		if filter.TaskKey != "" && row.TaskKey != filter.TaskKey {
+		if _, ok := m.transferTasks[row.ID][filter.TaskKey]; filter.TaskKey != "" && !ok {
 			continue
 		}
 		if filter.TokenAddress != "" && tr.TokenAddress != filter.TokenAddress {
@@ -467,6 +535,12 @@ func (m *IngestMemoryStore) ListDecodedTransfers(_ context.Context, filter model
 	if len(matched) > limit {
 		matched = matched[:limit]
 	}
+	for i := range matched {
+		for task := range m.transferTasks[matched[i].ID] {
+			matched[i].TaskKeys = append(matched[i].TaskKeys, task)
+		}
+		sort.Strings(matched[i].TaskKeys)
+	}
 	return matched, nil
 }
 
@@ -477,7 +551,6 @@ func (m *IngestMemoryStore) ListTaskOverviews(_ context.Context, chainNetworkID 
 	defer m.mu.RUnlock()
 
 	prefix := fmt.Sprintf("%d:", chainNetworkID)
-	netReorgs := m.netCursors[chainNetworkID].reorgEvents
 	var out []model.TaskOverview
 	for key, spec := range m.tasks {
 		if !strings.HasPrefix(key, prefix) {
@@ -492,7 +565,7 @@ func (m *IngestMemoryStore) ListTaskOverviews(_ context.Context, chainNetworkID 
 			Enabled:           spec.Enabled,
 			LastScannedHeight: tc.height,
 			LastBlockHash:     tc.hash,
-			ReorgEvents:       netReorgs,
+			ReorgEvents:       tc.reorgEvents,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -606,20 +679,21 @@ func memoryTokenType(chainType model.ChainType, t model.TransferType) string {
 	}
 }
 
-// hasDuplicateTransferLocked 双向判断转账记录是否已存在于任意任务中（兼容规范 event_index 与 alc: 五元组）。
-// hasDuplicateTransferLocked bidirectionally checks whether a transfer already exists across any task or alc: format.
-func (m *IngestMemoryStore) hasDuplicateTransferLocked(chainNetworkID uint64, tr *model.DecodedTransfer) bool {
+// duplicateTransferIDLocked 返回规范流水 ID，仅为非 EVM 链保留历史五元组兼容。
+// duplicateTransferIDLocked returns the canonical row ID, retaining tuple fallback only outside EVM.
+func (m *IngestMemoryStore) duplicateTransferIDLocked(chainNetworkID uint64, chainType model.ChainType, tr *model.DecodedTransfer) int64 {
 	isAlc := strings.HasPrefix(tr.EventIndex, "alc:")
+	var fallback int64
 	for _, row := range m.transferRows {
 		if row.Transfer.ChainNetworkID != chainNetworkID || row.Transfer.TxHash != tr.TxHash {
 			continue
 		}
-		if !isAlc && row.Transfer.EventIndex == tr.EventIndex {
-			return true
+		if row.Transfer.EventIndex == tr.EventIndex {
+			return row.ID
 		}
 		// 若任一侧为 alc: 格式，则按五元组 (token, from, to, amount, type) 双向兜底去重。
 		// When either side uses an alc: locator, fall back to bidirectional 5-tuple matching.
-		if !isAlc && !strings.HasPrefix(row.Transfer.EventIndex, "alc:") {
+		if chainType == model.ChainTypeEVM || (!isAlc && !strings.HasPrefix(row.Transfer.EventIndex, "alc:")) {
 			continue
 		}
 		amtMatch := (row.Transfer.Amount == nil && tr.Amount == nil) ||
@@ -628,11 +702,11 @@ func (m *IngestMemoryStore) hasDuplicateTransferLocked(chainNetworkID uint64, tr
 			row.Transfer.FromAddress == tr.FromAddress &&
 			row.Transfer.ToAddress == tr.ToAddress &&
 			row.Transfer.TransferType == tr.TransferType &&
-			amtMatch {
-			return true
+			amtMatch && fallback == 0 {
+			fallback = row.ID
 		}
 	}
-	return false
+	return fallback
 }
 
 // Close 为空操作。

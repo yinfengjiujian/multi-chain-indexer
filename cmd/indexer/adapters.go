@@ -82,6 +82,12 @@ func (s pgDeliveryStore) ListDueDeliveries(ctx context.Context, chainNetworkID u
 	return out, nil
 }
 
+// BeginWebhookDispatch 在发出请求前确认记录未作废。
+// BeginWebhookDispatch checks that rollback has not revoked the delivery before dispatch.
+func (s pgDeliveryStore) BeginWebhookDispatch(ctx context.Context, id int64) (bool, error) {
+	return s.store.BeginWebhookDispatch(ctx, id)
+}
+
 // MarkDeliveryResult 将投递结果持久化回 webhook_delivery 表。
 // MarkDeliveryResult persists a webhook delivery attempt outcome back to PostgreSQL.
 func (s pgDeliveryStore) MarkDeliveryResult(ctx context.Context, id int64, outcome webhook.DeliveryOutcome) error {

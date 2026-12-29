@@ -285,8 +285,8 @@ type DecodedTransferFilter struct {
 	// 必选：所属链网络 ID。
 	// Required owning chain network ID.
 	ChainNetworkID uint64
-	// 可选：按任务标识筛选。
-	// Optional task key filter.
+	// 可选：按命中任务筛选，不限于首次写入任务。
+	// Optional matching task, not necessarily the first writer.
 	TaskKey string
 	// 可选：按转出或接收地址筛选。
 	// Optional sender or recipient address filter.
@@ -314,9 +314,12 @@ type StoredTransfer struct {
 	// 数据库自增主键 ID（Keyset 分页第二键）。
 	// Monotonic row ID used as the keyset tie-breaker.
 	ID int64
-	// 产出本条记录的任务标识。
-	// Task key that produced this record.
+	// 首次写入本条流水的任务标识。
+	// Task key that first persisted this transfer.
 	TaskKey string
+	// 已记录的全部命中任务标识。
+	// All recorded task keys that matched this transfer.
+	TaskKeys []string
 	// 标准化转账记录详情。
 	// Persisted decoded transfer record.
 	Transfer DecodedTransfer

@@ -53,6 +53,7 @@ export interface TasksResponse {
 export interface TransferItem {
   id: number
   taskKey: string
+  taskKeys: string[]
   blockHeight: number
   txHash: string
   eventIndex: string

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math/big"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -55,10 +54,10 @@ type nativeTransfer struct {
 // tokenTransfer 描述增强交易中的 SPL Token 转账项。
 // tokenTransfer models an SPL token transfer item.
 type tokenTransfer struct {
-	FromUserAccount string  `json:"fromUserAccount"`
-	ToUserAccount   string  `json:"toUserAccount"`
-	Mint            string  `json:"mint"`
-	TokenAmount     float64 `json:"tokenAmount"`
+	FromUserAccount string      `json:"fromUserAccount"`
+	ToUserAccount   string      `json:"toUserAccount"`
+	Mint            string      `json:"mint"`
+	TokenAmount     json.Number `json:"tokenAmount"`
 }
 
 // Provider 将 Helius 增强交易 API 适配为跨链 backfill.HistoryProvider 插件。
@@ -182,10 +181,16 @@ func (p *Provider) FetchTransfers(ctx context.Context, q backfill.HistoryQuery) 
 			})
 		}
 		for i, tt := range tx.TokenTransfers {
-			if tt.TokenAmount <= 0 || tt.Mint == "" {
+			if tt.Mint == "" {
 				continue
 			}
-			amtStr := formatFloatAmount(tt.TokenAmount)
+			amtStr, err := decimalAmount(tt.TokenAmount)
+			if err != nil {
+				return backfill.HistoryPage{}, fmt.Errorf("helius tx %s token transfer %d: %w", tx.Signature, i, err)
+			}
+			if amtStr == "" {
+				continue
+			}
 			items = append(items, backfill.HistoryTransfer{
 				BlockHeight:  tx.Slot,
 				TxHash:       tx.Signature,
@@ -216,18 +221,41 @@ func safeUnix(ts int64) uint64 {
 	return uint64(ts)
 }
 
-// formatFloatAmount 将 Helius tokenAmount 浮点数格式化为无科学计数法的十进制字符串。
-// formatFloatAmount formats a float64 token amount without scientific notation.
-func formatFloatAmount(v float64) string {
-	rat := new(big.Rat).SetFloat64(v)
-	if rat == nil {
-		return "0"
+// decimalAmount 将正 JSON 金额精确展开为十进制；缺失或非正金额返回空串。
+// decimalAmount expands a positive JSON amount exactly, returning empty for absent or nonpositive amounts.
+func decimalAmount(amount json.Number) (string, error) {
+	s := amount.String()
+	if s == "" || s[0] == '-' {
+		return "", nil
 	}
-	s := rat.FloatString(9)
-	s = strings.TrimRight(s, "0")
-	s = strings.TrimRight(s, ".")
-	if s == "" {
-		return "0"
+	var exponent int64
+	if pos := strings.IndexAny(s, "eE"); pos >= 0 {
+		// 限制展开长度，避免远超链上精度的指数导致不受限的内存分配。
+		// Bound expansion to avoid unbounded allocations for exponents far beyond on-chain precision.
+		var err error
+		exponent, err = strconv.ParseInt(s[pos+1:], 10, 16)
+		if err != nil {
+			return "", fmt.Errorf("unsupported tokenAmount exponent: %w", err)
+		}
+		s = s[:pos]
 	}
-	return s
+	whole, fraction, _ := strings.Cut(s, ".")
+	digits := whole + fraction
+	point := len(whole) + int(exponent)
+	switch {
+	case point <= 0:
+		whole, fraction = "0", strings.Repeat("0", -point)+digits
+	case point >= len(digits):
+		whole, fraction = digits+strings.Repeat("0", point-len(digits)), ""
+	default:
+		whole, fraction = digits[:point], digits[point:]
+	}
+	whole, fraction = strings.TrimLeft(whole, "0"), strings.TrimRight(fraction, "0")
+	if fraction == "" {
+		return whole, nil
+	}
+	if whole == "" {
+		whole = "0"
+	}
+	return whole + "." + fraction, nil
 }

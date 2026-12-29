@@ -9,9 +9,9 @@ import (
 // IngestStore 定义单链多任务一次采集扇出所需的最小原子存储契约（供 engine 与 storage 解耦共享）。
 // IngestStore defines the minimal atomic persistence contract shared by engine and storage layers.
 type IngestStore interface {
-	// GetNetworkCursor 读取指定链网络当前已提交的游标高度与哈希；无历史记录时 found 返回 false。
-	// GetNetworkCursor returns the committed tip height and hash for the network, or found=false if empty.
-	GetNetworkCursor(ctx context.Context, chainNetworkID uint64) (height uint64, hash string, found bool, err error)
+	// GetMountedCursor 返回指定网络中已挂载任务的最低已有游标及对应哈希；无匹配游标时 found 为 false。
+	// GetMountedCursor returns the lowest existing cursor and its hash among the mounted tasks, or found=false if none match.
+	GetMountedCursor(ctx context.Context, chainNetworkID uint64, taskKeys []string) (height uint64, hash string, found bool, err error)
 	// GetRawBlock 读取指定链网络与高度的已落库规范区块摘要；不存在时返回 (nil, nil)。
 	// GetRawBlock loads the stored canonical block summary at (chainNetworkID, height), returning (nil, nil) if absent.
 	GetRawBlock(ctx context.Context, chainNetworkID uint64, height uint64) (*model.RawBlock, error)

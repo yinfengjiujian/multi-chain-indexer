@@ -125,6 +125,18 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 	if err := st.SaveIngestBatch(ctx, netID, blocks, commits); err != nil {
 		t.Fatalf("duplicate SaveIngestBatch failed: %v", err)
 	}
+	matches := []model.TaskCommit{{TaskKey: "history", Records: commits[0].Records[1:]}}
+	for i := 0; i < 2; i++ {
+		if n, err := st.SaveBackfillBatch(ctx, netID, blocks, matches); n != 0 || err != nil {
+			t.Fatalf("duplicate backfill inserted %d: %v", n, err)
+		}
+	}
+	taskFilter := model.DecodedTransferFilter{ChainNetworkID: netID, TaskKey: "history"}
+	hits, err := st.ListDecodedTransfers(ctx, taskFilter)
+	if err != nil || len(hits) != 1 || hits[0].TaskKey != "it_erc20" || hits[0].Transfer.TxHash != "0xtx2" ||
+		len(hits[0].TaskKeys) != 2 || hits[0].TaskKeys[0] != "history" || hits[0].TaskKeys[1] != "it_erc20" {
+		t.Fatalf("unexpected task memberships: %+v err=%v", hits, err)
+	}
 
 	// 4. 验证 Keyset 游标分页与 uint256 精度还原。
 	// 4. Verify keyset pagination ordering and exact uint256 round-trip precision.
@@ -144,6 +156,10 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 	// 5. Verify ON DELETE CASCADE removes forked block 101 data and rewinds cursors to 100.
 	if err := st.RollbackNetworkFrom(ctx, netID, 101); err != nil {
 		t.Fatalf("RollbackNetworkFrom failed: %v", err)
+	}
+	var memberships int
+	if err := cleanupPool.QueryRow(ctx, `SELECT COUNT(*) FROM chain_transfer_task WHERE transfer_id = $1`, hits[0].ID).Scan(&memberships); err != nil || memberships != 0 {
+		t.Fatalf("orphan task memberships after rollback: %d (%v)", memberships, err)
 	}
 	tipH, tipHash, ok, err := st.GetNetworkCursor(ctx, netID)
 	if err != nil || !ok || tipH != 100 || tipHash != "0xh100" {
@@ -360,8 +376,8 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected completed backfill job: %+v err=%v", doneBF, err)
 	}
 
-	// 验证跨 task_key 自动去重：实时任务 it_erc20 已存 0xtx1#0，回填任务分别用规范序号和 alc: 五元组写入均必须被自动跳过且返回 0。
-	// Verify cross-task backfill deduplication for both canonical event_index and alc: tuple matches returning 0 inserted rows.
+	// 同一事件跨任务去重；相同内容但不同日志位置的回填记录必须保留。
+	// Skip the existing event across tasks but retain an identical payload at another log index.
 	dupInserted, err := st.SaveBackfillBatch(ctx, netID, blocks[:1], []model.TaskCommit{{
 		TaskKey: "it_bf_dup",
 		Records: []model.DecodedRecord{
@@ -371,18 +387,18 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 				TransferType: model.TransferTypeToken, DecoderName: "erc20_transfer", DecoderVersion: "v1",
 			}},
 			{Kind: "alchemy_erc20", Transfer: &model.DecodedTransfer{
-				ChainNetworkID: netID, BlockHeight: 100, TxHash: "0xtx1", EventIndex: "alc:legacy:0",
+				ChainNetworkID: netID, BlockHeight: 100, TxHash: "0xtx1", EventIndex: "1",
 				TokenAddress: "0xtok1", FromAddress: "0xa", ToAddress: "0xb", Amount: hugeAmount,
 				TransferType: model.TransferTypeToken, DecoderName: "alchemy_erc20", DecoderVersion: "v1",
 			}},
 		},
 	}})
-	if err != nil || dupInserted != 0 {
+	if err != nil || dupInserted != 1 {
 		t.Fatalf("dedup SaveBackfillBatch failed: inserted=%d err=%v", dupInserted, err)
 	}
 	var dupCount int
-	if err := cleanupPool.QueryRow(ctx, `SELECT COUNT(*) FROM chain_transfer WHERE chain_network_id = $1 AND task_key = 'it_bf_dup'`, int64(netID)).Scan(&dupCount); err != nil || dupCount != 0 {
-		t.Fatalf("expected 0 duplicate backfill rows under it_bf_dup, got %d err=%v", dupCount, err)
+	if err := cleanupPool.QueryRow(ctx, `SELECT COUNT(*) FROM chain_transfer WHERE chain_network_id = $1 AND task_key = 'it_bf_dup'`, int64(netID)).Scan(&dupCount); err != nil || dupCount != 1 {
+		t.Fatalf("expected one distinct backfilled log under it_bf_dup, got %d err=%v", dupCount, err)
 	}
 
 	// 11. 验证 sync_gap 相邻区间自动合并与状态流转。
@@ -403,8 +419,8 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected resolved gaps: %+v err=%v", resolvedGaps, err)
 	}
 
-	// 12. 验证全局防重：先回填 alc: 后实时扫（不同 task_key + 规范序号）仍跳过，且数据库硬唯一索引兜底拦截并发双写。
-	// 12. Verify global bidirectional dedup (backfill->live) and DB-level unique index enforcement across task keys.
+	// 12. 旧的不透明 Alchemy 行不能屏蔽随后实时扫描的规范位置。
+	// 12. A legacy opaque Alchemy row must not suppress a canonical log during subsequent live ingest.
 	revInserted, err := st.SaveBackfillBatch(ctx, netID, blocks[:1], []model.TaskCommit{{
 		TaskKey: "it_bf_first",
 		Records: []model.DecodedRecord{{
@@ -463,7 +479,12 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 		t.Fatalf("expected 0 inserted for duplicate hookCommit, got %d err=%v", hookDupInserted, err)
 	}
 	var hookDelCount, reorgDelCount int
-	eventID := fmt.Sprintf("%d:0xtx_hook:5", netID)
+	var deliveryID int64
+	var eventID string
+	if err := cleanupPool.QueryRow(ctx, `SELECT id, event_id FROM webhook_delivery
+		WHERE endpoint_id=$1 AND payload->>'txHash'='0xtx_hook'`, epTransfer.ID).Scan(&deliveryID, &eventID); err != nil {
+		t.Fatal(err)
+	}
 	if err := cleanupPool.QueryRow(ctx, `SELECT COUNT(*) FROM webhook_delivery WHERE endpoint_id = $1 AND event_id = $2`,
 		epTransfer.ID, eventID).Scan(&hookDelCount); err != nil || hookDelCount != 1 {
 		t.Fatalf("expected 1 webhook_delivery for it-wh-transfer, got %d err=%v", hookDelCount, err)
@@ -486,8 +507,8 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 		t.Fatalf("reverse live ingest failed: %v", err)
 	}
 	var revCount int
-	if err := cleanupPool.QueryRow(ctx, `SELECT COUNT(*) FROM chain_transfer WHERE chain_network_id = $1 AND tx_hash = '0xtx_rev'`, int64(netID)).Scan(&revCount); err != nil || revCount != 1 {
-		t.Fatalf("expected 1 row for 0xtx_rev across backfill->live, got %d err=%v", revCount, err)
+	if err := cleanupPool.QueryRow(ctx, `SELECT COUNT(*) FROM chain_transfer WHERE chain_network_id = $1 AND tx_hash = '0xtx_rev'`, int64(netID)).Scan(&revCount); err != nil || revCount != 2 {
+		t.Fatalf("expected opaque row and canonical log for 0xtx_rev, got %d err=%v", revCount, err)
 	}
 
 	// 直接验证数据库硬唯一索引 uidx_chain_transfer_canonical_event 会拒绝跨 task_key 的同事件插入。
@@ -505,4 +526,69 @@ func TestPostgresStoreEndToEnd(t *testing.T) {
 	if rawDupErr == nil {
 		t.Fatalf("expected DB unique index uidx_chain_transfer_canonical_event to reject duplicate cross-task insert")
 	}
+
+	t.Run("resume only mounted tasks", func(t *testing.T) {
+		// 两个任务均停在 100；仅保留 ERC20 后，连续两批都应从它自己的进度续扫。
+		// Both tasks are at 100. Once only ERC20 is mounted, two successive batches must resume from its cursor.
+		for want := uint64(100); want < 102; want++ {
+			h, hash, found, err := st.GetMountedCursor(ctx, netID, []string{"it_erc20"})
+			if err != nil || !found || h != want || hash != fmt.Sprintf("0xh%d", want) {
+				t.Fatalf("want mounted cursor at %d, got %d %q found=%t err=%v", want, h, hash, found, err)
+			}
+			b := model.RawBlock{Height: h + 1, Hash: fmt.Sprintf("0xh%d", h+1), ParentHash: hash, Finality: model.FinalityConfirmed}
+			if err := st.SaveIngestBatch(ctx, netID, []model.RawBlock{b}, []model.TaskCommit{{TaskKey: "it_erc20", LastBlock: b.Height, LastHash: b.Hash}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := st.RollbackNetworkFrom(ctx, netID, 102); err != nil {
+			t.Fatal(err)
+		}
+		h, hash, found, err := st.GetMountedCursor(ctx, netID, []string{"it_erc20", "it_erc721"})
+		if err != nil || !found || h != 100 || hash != "0xh100" {
+			t.Fatalf("expected lagging task to remain at 100, got %d %q found=%t err=%v", h, hash, found, err)
+		}
+		for _, keys := range [][]string{nil, {"new-task"}} {
+			if _, _, found, err := st.GetMountedCursor(ctx, netID, keys); err != nil || found {
+				t.Fatalf("unexpected cursor for %v: found=%t err=%v", keys, found, err)
+			}
+		}
+	})
+	t.Run("reorg during webhook dispatch", func(t *testing.T) {
+		if ok, err := st.BeginWebhookDispatch(ctx, deliveryID); err != nil || !ok {
+			t.Fatalf("begin dispatch: ok=%v err=%v", ok, err)
+		}
+		if err := st.RollbackNetworkFrom(ctx, netID, 100); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpdateWebhookDeliveryResult(ctx, deliveryID, "delivered", 1, 200, "", nil); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := st.BeginWebhookDispatch(ctx, deliveryID); err != nil || ok {
+			t.Fatalf("stale delivery: ok=%v err=%v", ok, err)
+		}
+		if err := st.RetryWebhookDelivery(ctx, netID, deliveryID); !errors.Is(err, coreerrors.ErrNotFound) {
+			t.Fatalf("revoked retry: %v", err)
+		}
+		var n int
+		if err := cleanupPool.QueryRow(ctx, `SELECT count(*) FROM webhook_delivery
+			WHERE endpoint_id=$1 AND status='pending' AND payload->>'eventType'='transfer.reverted'
+			AND payload->>'revertsEventId'=$2`, epTransfer.ID, eventID).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("expected one reversal, got %d err=%v", n, err)
+		}
+		if err := st.SaveIngestBatch(ctx, netID, blocks[:1], hookCommit); err != nil {
+			t.Fatal(err)
+		}
+		var newID string
+		if err := cleanupPool.QueryRow(ctx, `SELECT event_id FROM webhook_delivery WHERE
+			endpoint_id=$1 AND payload->>'eventType'='transfer' AND status='pending'`, epTransfer.ID).Scan(&newID); err != nil || newID == eventID {
+			t.Fatalf("expected independent re-inclusion: id=%q err=%v", newID, err)
+		}
+		if err := st.RollbackNetworkFrom(ctx, netID, 100); err != nil {
+			t.Fatal(err)
+		}
+		if err := cleanupPool.QueryRow(ctx, `SELECT count(*) FROM webhook_delivery WHERE
+			endpoint_id=$1 AND payload->>'revertsEventId'=$2`, epTransfer.ID, newID).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("unsent transfer must not generate reversal, got %d err=%v", n, err)
+		}
+	})
 }

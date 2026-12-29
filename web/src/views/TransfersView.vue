@@ -164,7 +164,7 @@ onMounted(() => {
             <th>ID</th>
             <th>区块</th>
             <th>类型</th>
-            <th>任务</th>
+            <th>命中任务</th>
             <th>交易哈希</th>
             <th>合约地址</th>
             <th>转出 → 转入</th>
@@ -185,7 +185,7 @@ onMounted(() => {
                 {{ row.transferType }}
               </StatusBadge>
             </td>
-            <td class="mono">{{ row.taskKey }}</td>
+            <td class="mono">{{ row.taskKeys?.join('、') || row.taskKey }}</td>
             <td class="mono" @click.stop>
               <span class="cell-inline">
                 <a class="ext-link" :href="txExplorerUrl(row.txHash, status?.network)" target="_blank" rel="noreferrer">

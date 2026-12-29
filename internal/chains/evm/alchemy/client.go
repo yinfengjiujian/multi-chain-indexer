@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -46,8 +47,8 @@ type TransferQuery struct {
 	// 按接收方过滤（与 FromAddress 二选一）。
 	// Optional recipient address filter.
 	ToAddress string
-	// 资产类别列表（external / internal / erc20 / erc721 / erc1155）。
-	// Asset categories requested.
+	// 支持的资产类别为 external / internal / erc20 / erc721。
+	// Supported categories: external / internal / erc20 / erc721.
 	Categories []string
 	// 单页最大返回条数（Alchemy 上限 1000）。
 	// Max entries per page (up to 1000).
@@ -66,9 +67,9 @@ type TransferItem struct {
 	// 交易哈希（小写 0x...）。
 	// Transaction hash.
 	TxHash string
-	// 唯一事件定位键（来自 Alchemy uniqueId，保证幂等防重）。
-	// Deterministic unique ID for idempotent storage.
-	UniqueID string
+	// 与实时扫描一致的事件位置，内部转账则使用独立的 trace 标识。
+	// Live-compatible event locator, or a separate trace identity for internal sends.
+	EventIndex string
 	// 转出方地址（小写）。
 	// Sender address.
 	From string
@@ -204,7 +205,7 @@ func (c *Client) GetAssetTransfers(ctx context.Context, q TransferQuery) (PageRe
 		return PageResult{}, err
 	}
 
-	return parseAssetTransfersResponse(raw)
+	return c.parseAssetTransfersResponse(ctx, raw)
 }
 
 // postWithRetry 执行请求间隔限速并在 HTTP 429 / 5xx 时按退避重试（错误信息绝不回显 RPC URL）。
@@ -285,21 +286,23 @@ func (c *Client) waitTurn(ctx context.Context) error {
 
 // parseAssetTransfersResponse 反序列化 Alchemy 返回并还原精确大整数金额。
 // parseAssetTransfersResponse decodes the JSON-RPC payload into normalized TransferItems.
-func parseAssetTransfersResponse(raw []byte) (PageResult, error) {
+func (c *Client) parseAssetTransfersResponse(ctx context.Context, raw []byte) (PageResult, error) {
 	var rpcResp struct {
-		Result struct {
+		Result *struct {
 			PageKey   string `json:"pageKey"`
 			Transfers []struct {
-				BlockNum    string   `json:"blockNum"`
-				UniqueID    string   `json:"uniqueId"`
-				Hash        string   `json:"hash"`
-				From        string   `json:"from"`
-				To          string   `json:"to"`
-				Asset       string   `json:"asset"`
-				Category    string   `json:"category"`
-				TokenID     string   `json:"tokenId"`
-				Value       *float64 `json:"value"`
-				RawContract struct {
+				BlockNum      string          `json:"blockNum"`
+				UniqueID      string          `json:"uniqueId"`
+				Hash          string          `json:"hash"`
+				From          string          `json:"from"`
+				To            string          `json:"to"`
+				Asset         string          `json:"asset"`
+				Category      string          `json:"category"`
+				TokenID       string          `json:"tokenId"`
+				ERC721TokenID string          `json:"erc721TokenId"`
+				LogIndex      json.RawMessage `json:"logIndex"`
+				Value         *float64        `json:"value"`
+				RawContract   struct {
 					Value   string `json:"value"`
 					Address string `json:"address"`
 					Decimal string `json:"decimal"`
@@ -320,8 +323,12 @@ func parseAssetTransfersResponse(raw []byte) (PageResult, error) {
 	if rpcResp.Error != nil {
 		return PageResult{}, fmt.Errorf("alchemy rpc error %d: %s", rpcResp.Error.Code, rpcResp.Error.Message)
 	}
+	if rpcResp.Result == nil || rpcResp.Result.Transfers == nil {
+		return PageResult{}, fmt.Errorf("alchemy response missing transfers")
+	}
 
 	items := make([]TransferItem, 0, len(rpcResp.Result.Transfers))
+	receipts := make(map[string]*transferReceipt)
 	for _, tr := range rpcResp.Result.Transfers {
 		height := parseHexUint64(tr.BlockNum)
 		decimals := int(parseHexUint64(tr.RawContract.Decimal))
@@ -332,17 +339,22 @@ func parseAssetTransfersResponse(raw []byte) (PageResult, error) {
 			tokenAddr = model.NativeTokenAddress
 			decimals = 18
 		}
-		if tokenAddr == "" {
-			continue
+		hash := strings.ToLower(strings.TrimSpace(tr.Hash))
+		if tokenAddr == "" || hash == "" {
+			return PageResult{}, fmt.Errorf("alchemy %s transfer missing contract or transaction hash", cat)
 		}
 
 		amount := big.NewInt(0)
 		if cat == "erc721" {
 			amount = big.NewInt(1)
 		} else if tr.RawContract.Value != "" && tr.RawContract.Value != "0x" {
-			if parsed, ok := new(big.Int).SetString(strings.TrimPrefix(tr.RawContract.Value, "0x"), 16); ok {
+			if parsed, ok := new(big.Int).SetString(strings.TrimPrefix(tr.RawContract.Value, "0x"), 16); ok && parsed.Sign() >= 0 {
 				amount = parsed
+			} else {
+				return PageResult{}, fmt.Errorf("invalid %s transfer value in %s", cat, hash)
 			}
+		} else if cat == "erc20" {
+			return PageResult{}, fmt.Errorf("missing ERC20 transfer value in %s", hash)
 		}
 
 		var ts uint64
@@ -352,12 +364,9 @@ func parseAssetTransfersResponse(raw []byte) (PageResult, error) {
 			}
 		}
 
-		eventIdx := canonicalEventIndex(cat, tr.UniqueID)
-
-		items = append(items, TransferItem{
+		item := TransferItem{
 			BlockHeight:  height,
-			TxHash:       strings.ToLower(strings.TrimSpace(tr.Hash)),
-			UniqueID:     eventIdx,
+			TxHash:       hash,
 			From:         strings.ToLower(strings.TrimSpace(tr.From)),
 			To:           strings.ToLower(strings.TrimSpace(tr.To)),
 			Category:     cat,
@@ -366,37 +375,34 @@ func parseAssetTransfersResponse(raw []byte) (PageResult, error) {
 			Decimals:     decimals,
 			Amount:       amount,
 			Timestamp:    ts,
-		})
+		}
+		switch cat {
+		case "external":
+			item.EventIndex = "tx"
+		case "internal":
+			if strings.TrimSpace(tr.UniqueID) == "" {
+				return PageResult{}, fmt.Errorf("missing internal trace identity in %s", hash)
+			}
+			item.EventIndex = "alc:" + strings.TrimSpace(tr.UniqueID)
+		case "erc20", "erc721":
+			tokenID := tr.TokenID
+			if tokenID == "" {
+				tokenID = tr.ERC721TokenID
+			}
+			idx, err := c.logIndex(ctx, item, tr.LogIndex, tr.UniqueID, tokenID, receipts)
+			if err != nil {
+				return PageResult{}, err
+			}
+			item.EventIndex = strconv.FormatUint(idx, 10)
+		default:
+			return PageResult{}, fmt.Errorf("unsupported Alchemy transfer category %q", cat)
+		}
+		items = append(items, item)
 	}
 	return PageResult{
 		Transfers: items,
 		PageKey:   strings.TrimSpace(rpcResp.Result.PageKey),
 	}, nil
-}
-
-// canonicalEventIndex 将 Alchemy uniqueId 归一化为与实时 RPC 扫描一致的 event_index，实现自动去重。
-// canonicalEventIndex maps Alchemy uniqueId to the same event_index format used by live RPC scanning.
-func canonicalEventIndex(category, uniqueID string) string {
-	// 外层原生 ETH 转账与 native_transfer@v1 统一使用 "tx"。
-	// Outer native ETH sends share "tx" with native_transfer@v1.
-	if category == "external" {
-		return "tx"
-	}
-	uid := strings.TrimSpace(uniqueID)
-	// 标准日志类（erc20 / erc721）的 uniqueId 形如 "0x...:log:3"，提取真实十进制 logIndex。
-	// Extract the decimal logIndex from Alchemy log uniqueIds (e.g., "0x...:log:3").
-	if idx := strings.LastIndex(uid, ":log:"); idx >= 0 {
-		logIdx := strings.TrimSpace(uid[idx+len(":log:"):])
-		if logIdx != "" {
-			return logIdx
-		}
-	}
-	// internal 内部转账等无标准日志序号的记录保留 alc: 前缀，由存储层按业务五元组兜底去重。
-	// Keep the alc: prefix for non-log items (e.g., internal transfers); store falls back to tuple dedup.
-	if uid == "" {
-		return "alc:" + category
-	}
-	return "alc:" + uid
 }
 
 // parseHexUint64 解析可选的 0x 十六进制无符号整数，失败时返回 0。

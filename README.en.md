@@ -20,6 +20,7 @@ Just like payment details exist inside Stripe/PayPal yet businesses still sync t
    Letting end users hit Alchemy, Infura, or TronGrid directly quickly causes `429` throttling and high bills. Fetching **each block once, fanning out in memory, and serving reads from PostgreSQL** minimizes external RPC cost.
 3. **Chains do not push notifications and can reorg**
    - **Proactive delivery**: Matching a `watched_address` atomically enqueues an **HMAC-SHA256 signed webhook** with exponential backoff retries (for deposits, order settlement, and alerts).
+   - **Reorg delivery contract**: A `transfer` has an opaque `eventId` for that inclusion. A rollback voids unsent notifications; possibly sent ones generate `transfer.reverted` at the original endpoint, referencing `revertsEventId`. Consumers must deduplicate and persist reversal tombstones atomically with their ledger, even when a reversal arrives first. Re-inclusion gets a fresh ID. Stop old workers before migrating and restarting.
    - **Reliability**: Confirmation lag / native `finalized` heads, `parentHash` **reorg rollback with depth guards**, resumable cursors, and global unique constraints prevent missed or duplicated credits.
 4. **Unified schema & API across heterogeneous chains**
    EVM (`0x` + JSON-RPC + logs), TRON (case-sensitive Base58 `T...` + HTTP API), and Solana (slots + instructions) are normalized into one `chain_transfer` schema and REST API so downstream services stay decoupled.
@@ -33,7 +34,7 @@ Just like payment details exist inside Stripe/PayPal yet businesses still sync t
   - `internal/core/{model,ports,errors}`: Chain-agnostic models, `IngestStore` / `QueryStore` / `AdminStore` / `BackfillStore` / `GapStore` / `ChainAdapter` / `Scope` / `Decoder` contracts, and 8 sentinel errors (including `ErrHistoryPruned`).
   - `internal/engine/{registry,scope,runner,scheduler,backfill}`: Static registries, 4 built-in scopes (`full`/`contract`/`address`/`composite` + incremental `AddressScope` reloader), single-fetch multi-task fan-out `Ingestor` (with `resolveInitialStartBlock` wiring and `gap_policy: halt | skip_and_record`), `ErrReorgTooDeep` guard, concurrent fault-isolated multi-chain `Scheduler` (backs off cleanly on `4444`), and chain-agnostic `backfill.Worker` with `HistoryProviderRegistry` (`rpc_range` + `alchemy`, extensible to `trongrid`/`helius`), protected by a dedicated `backfill:<network>` advisory lock so `--mode=api` can also run backfill jobs safely without touching `indexer_cursor`.
   - `internal/chains/evm/{client,planner,scanner,decoder,mapper,finality,tokenmeta,blocktime,alchemy}`: Error classification (including EIP-4444 `4444` and `-32701`) & backoff retries, `FailoverClient` ordered multi-RPC failover (`rpc_urls` with cooldown and archive fallback), batched headers, on-demand native ETH scanning, range bisection, `erc20_transfer@v1` / `erc721_transfer@v1` / `native_transfer@v1` decoders, query plan merging, `finalized` head support, reorg depth guard, ERC-20 metadata resolver + enrichment worker (`tokenmeta`), binary-search timestamp-to-block resolver (`blocktime`), and rate-limited Alchemy history client (`alchemy`).
-  - `internal/storage/{postgres,memory}` + `migrations/{001_init_core,002_platform_tables,003_backfill_jobs,004_sync_gaps,005_transfer_global_unique}.sql`: 7 core tables + 4 platform tables + `backfill_job` + `sync_gap` + global unique index `uidx_chain_transfer_canonical_event` (Chinese DB comments, `ON DELETE CASCADE`, `NUMERIC(78,0)`, keyset indexes, advisory locks, bidirectional `alc:` dedup skipping duplicates silently, `EnsureNetwork`, `SyncTasks`, `AdminStore`, `BackfillStore`, and `GapStore`).
+  - `internal/storage/{postgres,memory}` + `migrations/{001_init_core,002_platform_tables,003_backfill_jobs,004_sync_gaps,005_transfer_global_unique}.sql`: 7 core tables + 4 platform tables + `backfill_job` + `sync_gap` + global unique index `uidx_chain_transfer_canonical_event` (Chinese DB comments, `ON DELETE CASCADE`, `NUMERIC(78,0)`, keyset indexes, advisory locks, cross-task event identity deduplication, `EnsureNetwork`, `SyncTasks`, `AdminStore`, `BackfillStore`, and `GapStore`).
   - `internal/webhook/`: HMAC-SHA256 signing (`X-Indexer-Signature`), exponential backoff dispatcher, and DB-backed retry worker wired into graceful shutdown.
   - `internal/observability/{logging,metrics}`: `slog` text/json logger with URL redaction and zero-dependency Prometheus `/metrics` (including `indexer_rpc_failovers_total` and `indexer_sync_gaps_total`).
   - `internal/api`: Stdlib `net/http` server exposing `/healthz`, `/metrics`, HMAC-SHA256 login (`/api/v1/auth/*`), query endpoints (`/api/v1/{chains,status,tasks,transfers}`), admin CRUD (`/api/v1/{watched-addresses,webhooks,webhook-deliveries,failed-events}`), dual-mode backfill routes (`/api/v1/{backfill-config,backfill-jobs}`), and sync gap routes (`/api/v1/sync-gaps`).
@@ -142,7 +143,7 @@ docker compose config -q
 | `GET /api/v1/chains` | List all registered chain networks (`?network=` switches active chain) |
 | `GET /api/v1/status?network=` | Network cursor tip, chain head & lag |
 | `GET /api/v1/tasks?network=` | Task declarations, per-task cursor heights & reorg counts |
-| `GET /api/v1/transfers?network=&task_key=&token=&address=&limit=&cursor_block=&cursor_id=` | Keyset-paginated decoded transfer history |
+| `GET /api/v1/transfers?network=&task_key=&token=&address=&limit=&cursor_block=&cursor_id=` | Keyset pagination; `task_key` matches any recorded task. `taskKey` is the first writer; `taskKeys` lists all recorded matches. Migration 006 can recover only the first writer for old data; replay adds other matches. |
 | `GET/POST /api/v1/watched-addresses`, `PATCH/DELETE /api/v1/watched-addresses/{id}` | Manage watched addresses (hot-reloaded by `AddressReloader`) |
 | `GET/POST /api/v1/webhooks`, `PATCH/DELETE /api/v1/webhooks/{id}` | Manage webhook endpoints (stores `secretEnvKey` only) |
 | `GET /api/v1/webhook-deliveries`, `POST /api/v1/webhook-deliveries/{id}/retry` | Inspect delivery audit log and retry failed rows |
@@ -168,8 +169,8 @@ All chain families share the same `resolveInitialStartBlock` + `indexer_cursor` 
 ### Automatic Cross-Task Backfill Deduplication
 
 `SaveBackfillBatch` automatically skips transfers already persisted by any live task while preserving `task_key` for traceability:
-- **Standard logs & native sends (RPC range & Alchemy `external`/`erc20`/`erc721`)**: Alchemy `uniqueId` is normalized to the canonical `logIndex` or `"tx"`, deduplicated by `(chain_network_id, transaction_id, event_index)`.
-- **Non-log traces (`alc:` prefix, e.g. `internal`)**: deduplicated by `(chain_network_id, transaction_id, token_id, from_address, to_address, amount, transfer_type)`.
+- **EVM logs**: ERC-20/721 transfers use the block-wide `logIndex`, not the amount or addresses. If Alchemy supplies no explicit log position, the client matches the transaction receipt and fails the page if no unique match exists. Both write orders use `(chain_network_id, transaction_id, event_index)`.
+- **Native EVM transfers**: external sends use `tx`; internal traces retain their individual `alc:<uniqueId>`. Legacy opaque IDs cannot suppress canonical logs. Existing opaque rows require receipt reconciliation rather than automatic merging.
 
 ---
 

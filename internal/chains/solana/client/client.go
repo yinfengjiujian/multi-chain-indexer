@@ -122,14 +122,32 @@ type ParsedTransaction struct {
 // ParsedMessage 描述交易消息中的账户列表与顶层指令列表。
 // ParsedMessage holds account keys and top-level instructions.
 type ParsedMessage struct {
+	// 按余额 accountIndex 排列的账户（jsonParsed 包含地址表加载项）。
+	// Accounts in balance accountIndex order, including jsonParsed lookup-table entries.
+	AccountKeys []AccountKey `json:"accountKeys"`
 	// 顶层指令列表。
 	// Top-level instructions.
 	Instructions []Instruction `json:"instructions"`
 }
 
-// TransactionMeta 描述交易执行错误与 CPI 内部指令列表。
-// TransactionMeta captures execution status and inner (CPI) instructions.
+// AccountKey 保存 jsonParsed 消息账户项的公钥。
+// AccountKey holds the public key of a jsonParsed message account.
+type AccountKey struct {
+	Pubkey string `json:"pubkey"`
+}
+
+// TokenBalance 将余额记录的 mint 关联到交易账户下标；缺失下标不代表零。
+// TokenBalance links a balance mint to a transaction account index; an absent index is not zero.
+type TokenBalance struct {
+	AccountIndex *int   `json:"accountIndex"`
+	Mint         string `json:"mint"`
+}
+
+// TransactionMeta 描述交易执行错误、代币余额与 CPI 内部指令。
+// TransactionMeta captures execution status, token balances, and inner (CPI) instructions.
 type TransactionMeta struct {
+	PreTokenBalances  []TokenBalance `json:"preTokenBalances"`
+	PostTokenBalances []TokenBalance `json:"postTokenBalances"`
 	// 非 nil 表示交易链上执行失败（索引器严格过滤）。
 	// Non-nil indicates an on-chain failed transaction (filtered out).
 	Err any `json:"err"`

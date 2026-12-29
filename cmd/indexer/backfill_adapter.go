@@ -182,7 +182,7 @@ func (a alchemyHistoryProvider) FetchTransfers(ctx context.Context, q backfill.H
 		items = append(items, backfill.HistoryTransfer{
 			BlockHeight:  tr.BlockHeight,
 			TxHash:       tr.TxHash,
-			EventIndex:   tr.UniqueID,
+			EventIndex:   tr.EventIndex,
 			From:         tr.From,
 			To:           tr.To,
 			Category:     tr.Category,

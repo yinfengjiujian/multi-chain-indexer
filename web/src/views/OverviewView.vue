@@ -93,7 +93,7 @@ function goTransfersWithQuery(query: Record<string, string>) {
           <tr>
             <th>区块</th>
             <th>类型</th>
-            <th>任务</th>
+            <th>命中任务</th>
             <th>交易哈希</th>
             <th>转出 → 转入</th>
             <th>金额 / 数量</th>
@@ -115,7 +115,7 @@ function goTransfersWithQuery(query: Record<string, string>) {
                 {{ row.transferType }}
               </StatusBadge>
             </td>
-            <td class="mono">{{ row.taskKey }}</td>
+            <td class="mono">{{ row.taskKeys?.join('、') || row.taskKey }}</td>
             <td class="mono">{{ shortHash(row.txHash, 10, 6) }}</td>
             <td class="mono">{{ shortHash(row.fromAddress, 6, 4) }} → {{ shortHash(row.toAddress, 6, 4) }}</td>
             <td class="mono amount" :title="row.amountRaw">

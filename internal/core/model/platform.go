@@ -87,7 +87,10 @@ type WebhookDelivery struct {
 	// 待投递的 JSON 载荷字符串。
 	// JSON payload body string.
 	Payload string `json:"payload"`
-	// 当前状态（pending / retrying / delivered / failed）。
+	// 曾开始投递的内部标记；即使人工重试也保留。
+	// Internal possible-dispatch marker retained across manual retries.
+	DispatchStarted bool `json:"-"`
+	// 当前状态（pending / retrying / delivered / failed / revoked）。
 	// Current delivery status.
 	Status string `json:"status"`
 	// 已尝试投递次数。

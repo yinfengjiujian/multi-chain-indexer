@@ -21,6 +21,12 @@ func (f *fakeDeliveryStore) ListDueDeliveries(context.Context, uint64, int) ([]D
 	return f.items, nil
 }
 
+// BeginWebhookDispatch 允许发送测试队列中非作废的记录。
+// BeginWebhookDispatch authorizes non-revoked fixture deliveries.
+func (f *fakeDeliveryStore) BeginWebhookDispatch(_ context.Context, id int64) (bool, error) {
+	return id != 4, nil
+}
+
 // MarkDeliveryResult 保存单条投递结果。
 // MarkDeliveryResult records the delivery outcome for the given ID.
 func (f *fakeDeliveryStore) MarkDeliveryResult(_ context.Context, id int64, outcome DeliveryOutcome) error {
@@ -54,6 +60,7 @@ func TestWorkerPersistentOutcomes(t *testing.T) {
 			{ID: 1, EndpointURL: srv.URL + "/ok", SecretEnvKey: "TEST_WH_SECRET", EventID: "e1", Payload: payload},
 			{ID: 2, EndpointURL: srv.URL + "/retry", EventID: "e2", Payload: payload, AttemptCount: 1},
 			{ID: 3, EndpointURL: srv.URL + "/fail", EventID: "e3", Payload: payload, AttemptCount: 0},
+			{ID: 4, EndpointURL: srv.URL + "/ok", EventID: "revoked", Payload: payload},
 		},
 		outcomes: make(map[int64]DeliveryOutcome),
 	}

@@ -27,7 +27,7 @@ const { copyWithToast } = useToast()
       </div>
 
       <div class="drawer-row">
-        <span class="drawer-label">类型 / 任务 / 解码器</span>
+        <span class="drawer-label">类型 / 首次来源 / 解码器</span>
         <span class="drawer-val">
           <StatusBadge :variant="row.transferType === 'NFT' ? 'nft' : row.transferType === 'NATIVE' ? 'ok' : 'token'">
             {{ row.transferType }}
@@ -37,6 +37,11 @@ const { copyWithToast } = useToast()
             {{ row.decoderName }}@{{ row.decoderVersion }}
           </span>
         </span>
+      </div>
+
+      <div class="drawer-row">
+        <span class="drawer-label">命中任务</span>
+        <span class="drawer-val mono">{{ row.taskKeys?.join('、') || row.taskKey }}</span>
       </div>
 
       <div class="drawer-row">

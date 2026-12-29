@@ -160,9 +160,13 @@ func (ing *Ingestor) SyncOnce(ctx context.Context) (uint64, error) {
 		return 0, fmt.Errorf("compute safe head: %w", err)
 	}
 
-	// 2) 从存储层读取该链网络上一次提交成功的游标高度与哈希；Go 函数可一次返回多个值。
-	// 2) Load the last committed tip height and hash; Go functions commonly return multiple values.
-	tipHeight, tipHash, hasCursor, err := ing.store.GetNetworkCursor(ctx, ing.opts.ChainNetworkID)
+	// 2) 只取本轮挂载任务的最低游标，避免停用或移除的任务阻塞续扫。
+	// 2) Resume from the lowest mounted task cursor so disabled or removed tasks cannot stall the scan.
+	taskKeys := make([]string, len(ing.tasks))
+	for i, task := range ing.tasks {
+		taskKeys[i] = task.TaskKey
+	}
+	tipHeight, tipHash, hasCursor, err := ing.store.GetMountedCursor(ctx, ing.opts.ChainNetworkID, taskKeys)
 	if err != nil {
 		return 0, fmt.Errorf("get network cursor: %w", err)
 	}
@@ -178,7 +182,7 @@ func (ing *Ingestor) SyncOnce(ctx context.Context) (uint64, error) {
 		} else if rolledBack {
 			// 回滚后重新读取最新游标并立即在本轮重扫规范分支。
 			// Re-read the rewound cursor and re-index the canonical branch immediately.
-			tipHeight, tipHash, hasCursor, err = ing.store.GetNetworkCursor(ctx, ing.opts.ChainNetworkID)
+			tipHeight, tipHash, hasCursor, err = ing.store.GetMountedCursor(ctx, ing.opts.ChainNetworkID, taskKeys)
 			if err != nil {
 				return 0, err
 			}

@@ -241,7 +241,8 @@ func (m *IngestMemoryStore) RetryWebhookDelivery(_ context.Context, chainNetwork
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i := range m.deliveries {
-		if m.deliveries[i].ChainNetworkID == chainNetworkID && m.deliveries[i].ID == id {
+		if m.deliveries[i].ChainNetworkID == chainNetworkID && m.deliveries[i].ID == id && m.deliveries[i].Status != "revoked" {
+			m.deliveries[i].DispatchStarted = m.deliveries[i].DispatchStarted || m.deliveries[i].AttemptCount > 0 || m.deliveries[i].Status == "delivered"
 			m.deliveries[i].Status = "pending"
 			m.deliveries[i].AttemptCount = 0
 			m.deliveries[i].LastError = ""
